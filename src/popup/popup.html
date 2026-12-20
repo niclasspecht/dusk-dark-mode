@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="color-scheme" content="dark" />
+    <title>Dusk</title>
+    <link rel="stylesheet" href="popup.css" />
+  </head>
+  <body>
+    <header>
+      <img class="logo" src="../icons/icon-32.png" alt="" width="22" height="22" />
+      <h1>Dusk</h1>
+      <label class="switch" title="Turn Dusk on or off everywhere">
+        <input type="checkbox" id="enabled" />
+        <span></span>
+      </label>
+    </header>
+
+    <section class="card site">
+      <div class="site-head">
+        <span class="host" id="host">—</span>
+      </div>
+      <p class="status" id="status"><i></i><span>Checking this page…</span></p>
+      <div class="segmented" id="site-mode" role="radiogroup" aria-label="Dark mode on this site">
+        <button data-mode="auto" role="radio" title="Darken only if the page is bright">Auto</button>
+        <button data-mode="on" role="radio" title="Always darken this site">Always</button>
+        <button data-mode="off" role="radio" title="Never darken this site">Never</button>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>Theme</h2>
+      <div class="themes" id="themes"></div>
+    </section>
+
+    <section class="card sliders">
+      <label><span>Brightness</span><output id="brightness-out"></output>
+        <input type="range" id="brightness" min="0" max="100" step="1" /></label>
+      <label><span>Contrast</span><output id="contrast-out"></output>
+        <input type="range" id="contrast" min="0" max="100" step="1" /></label>
+      <label><span>Dim images</span><output id="imageDim-out"></output>
+        <input type="range" id="imageDim" min="0" max="40" step="1" /></label>
+      <details>
+        <summary>Detection</summary>
+        <label><span>Sensitivity</span><output id="sensitivity-out"></output>
+          <input type="range" id="sensitivity" min="0" max="100" step="1" /></label>
+        <p class="hint">Higher darkens more pages. Lower only darkens very bright pages.</p>
+      </details>
+    </section>
+
+    <footer>
+      <span><kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>D</kbd> toggles this site</span>
+      <span id="version"></span>
+    </footer>
+    <script src="popup.js"></script>
+  </body>
+</html>

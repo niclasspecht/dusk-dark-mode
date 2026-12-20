@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Has its own dark mode</title>
+<style>
+  :root { --bg:#ffffff; --fg:#1a1a1a; --card:#f4f4f5; --line:#e4e4e7; --accent:#7c3aed; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg:#18181b; --fg:#fafafa; --card:#27272a; --line:#3f3f46; --accent:#a78bfa; }
+    .note { background:#3b2f00; color:#fde68a; }
+    .hero { background: #1e1b4b; }
+    img.logo { filter: invert(1); }
+    footer { color: #a1a1aa; }
+    a { color: #c4b5fd; }
+    h1 { letter-spacing: 0; }
+    .card:hover { background: #3f3f46; }
+  }
+  body { margin:0; background:var(--bg); color:var(--fg); font:15px/1.5 system-ui, sans-serif; }
+  .hero { background:#eef2ff; padding:32px; }
+  main { padding: 24px 32px; } .card { background:var(--card); border:1px solid var(--line); padding:16px; border-radius:8px; margin-bottom:12px; }
+  .note { background:#fef9c3; color:#713f12; padding:12px; border-radius:8px; }
+  .accent { color: var(--accent); font-weight:600; }
+  a { color: #6d28d9; }
+  footer { padding: 20px 32px; color:#71717a; }
+</style></head>
+<body><div class="hero"><h1>Site with a built-in dark theme</h1><p>Dusk should switch on this site's own dark theme instead of generating one.</p></div>
+<main><div class="card">Card using <span class="accent">accent color</span> and <a href="#">a link</a>.</div>
+<div class="card">Second card</div><p class="note">A note box with its own dark variant.</p></main>
+<footer>Footer text</footer></body></html>

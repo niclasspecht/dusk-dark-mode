@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>CSS-in-JS and late content</title>
+<style> body { margin:0; background:#fff; color:#222; font:15px/1.5 system-ui, sans-serif; } main { padding:32px; } </style>
+</head>
+<body><main><h1>Dynamic page</h1><p>Rules below are added with insertRule() after load, like styled-components does.</p><div id="slot"></div></main>
+<script>
+  const style = document.createElement('style');
+  document.head.appendChild(style);
+  setTimeout(() => {
+    style.sheet.insertRule('.sc-a1 { background: #f1f5f9; border: 1px solid #cbd5e1; padding: 16px; border-radius: 8px; color: #0f172a; }');
+    style.sheet.insertRule('.sc-b2 { background: #ff6600; color: white; padding: 8px 12px; border-radius: 6px; display: inline-block; margin-top: 8px; }');
+    const card = document.createElement('div');
+    card.className = 'sc-a1';
+    card.innerHTML = 'Card styled by insertRule <br><span class="sc-b2">Orange chip</span>';
+    document.getElementById('slot').appendChild(card);
+    const inline = document.createElement('div');
+    inline.style.cssText = 'margin-top:12px;padding:12px;background:#ffffff;border:1px solid #e5e5e5;color:#555';
+    inline.textContent = 'Late inline-styled element';
+    document.getElementById('slot').appendChild(inline);
+  }, 600);
+</script></body></html>
