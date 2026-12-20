@@ -102,6 +102,21 @@ export function isElevation(shadow: string): boolean {
   });
 }
 
+/**
+ * Role for the background of a declaration block. Cards, menus and sticky
+ * bars with a drop shadow become raised surfaces. Fixed layers are often
+ * modal backdrops: a translucent black there must stay dark (the shadow
+ * mapping), not turn into a light haze; with reduced opacity they are
+ * dimming layers (scrim).
+ */
+export function backgroundRole(style: CSSStyleDeclaration, backdrop = false): Role {
+  if (isElevation(style.getPropertyValue('box-shadow'))) return 'raised';
+  const fixed = style.getPropertyValue('position') === 'fixed';
+  const opacity = style.getPropertyValue('opacity');
+  if (backdrop || (fixed && opacity !== '' && parseFloat(opacity) < 1)) return 'scrim';
+  return fixed ? 'shadow' : 'bg';
+}
+
 export interface DeclResult {
   text: string;
   lightDark: number;
@@ -119,18 +134,7 @@ export function mirrorDeclarations(style: CSSStyleDeclaration, ctx: RewriteConte
   // Only a real image counts; resets like `mask-image: unset` don't draw anything.
   const masked = /url\(|gradient\(|var\(/.test(mask);
   let icon: DeclResult['icon'] = masked ? 1 : 0;
-  // Cards, menus and sticky bars with a drop shadow become raised surfaces.
-  // Full-screen fixed layers are usually modal backdrops: a translucent
-  // black there must stay dark (the shadow mapping), not turn into a light haze.
-  const fixed = style.getPropertyValue('position') === 'fixed';
-  const opacity = style.getPropertyValue('opacity');
-  const bgRole: Role = isElevation(style.getPropertyValue('box-shadow'))
-    ? 'raised'
-    : backdrop || (fixed && opacity !== '' && parseFloat(opacity) < 1)
-      ? 'scrim'
-      : fixed
-        ? 'shadow'
-        : 'bg';
+  const bgRole = backgroundRole(style, backdrop);
   for (let i = 0; i < style.length; i++) {
     const prop = style[i];
     if (prop.charCodeAt(0) === 45 && prop.charCodeAt(1) === 45) {

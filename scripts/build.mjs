@@ -40,7 +40,7 @@ const options = {
   bundle: true,
   format: 'iife',
   target: 'chrome111',
-  minify: !watch,
+  minify: !watch && !process.env.DUSK_NOMINIFY,
   sourcemap: watch ? 'inline' : false,
   legalComments: 'none',
   define: { __DEBUG__: JSON.stringify(Boolean(process.env.DUSK_DEBUG)) },

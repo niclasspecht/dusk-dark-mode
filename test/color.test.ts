@@ -202,7 +202,7 @@ test('detects class and attribute based dark theme selectors', async () => {
 });
 
 test('image classifier sorts artwork, mixed logos and photo cut-outs', async () => {
-  const { classify } = await import('../src/content/images.ts');
+  const { classify } = await import('../src/color/pixels.ts');
   const img = (pixel: (i: number) => [number, number, number, number]) => {
     const data = new Uint8ClampedArray(96 * 96 * 4);
     for (let i = 0; i < 96 * 96; i++) data.set(pixel(i), i * 4);
@@ -265,4 +265,31 @@ test('schedule windows, including ones that cross midnight', async () => {
   assert.equal(scheduleState(day, at(20)).active, false);
   assert.equal(scheduleState({ ...night, schedule: 'system' }, at(12), true).active, true);
   assert.equal(scheduleState(DEFAULT_SETTINGS, at(12)).active, true);
+});
+
+test('contrast ratio matches WCAG and picks readable ink', async () => {
+  const { contrast, inks } = await import('../src/content/contrast.ts');
+  near(contrast(parseColor('#fff')!, parseColor('#000')!), 21, 0.05);
+  near(contrast(parseColor('#777')!, parseColor('#fff')!), 4.48, 0.05);
+  const k = inks(palette);
+  // Bright yellow button: dark ink; dark red bar: light ink.
+  const yellow = transformOklch(parseColor('#ffd814')!, 'bg', palette);
+  assert.ok(contrast(k.dark, yellow) > contrast(k.light, yellow));
+  const red = parseColor('rgb(119,7,0)')!;
+  assert.ok(contrast(k.light, red) >= 7);
+});
+
+test('vivid fills keep their punch, signal yellow stays bright', () => {
+  const yellow = transformOklch(parseColor('#ffd814')!, 'bg', palette);
+  assert.ok(yellow.l > 0.72 && yellow.c > 0.12, `${yellow.l} ${yellow.c}`);
+  const orange = transformOklch(parseColor('#ff6a00')!, 'bg', palette);
+  near(orange.l, L('#ff6a00'), 0.01);
+});
+
+test('Tailwind 3 colors with a variable alpha are mapped, the alpha kept', () => {
+  const out = rewriteValue('rgb(255 255 255/var(--tw-bg-opacity))', 'bg', ctx());
+  assert.match(out, /^rgb\(\d+ \d+ \d+ \/ var\(--dk-b-tw-bg-opacity, var\(--tw-bg-opacity\)\)\)$/);
+  near(L(out.replace(/\/.*\)$/, ')')), palette.base, 0.01);
+  const text = rewriteValue('rgba(17, 24, 39, var(--tw-text-opacity))', 'text', ctx());
+  assert.ok(L(text.replace(/\/.*\)$/, ')')) > 0.85, text);
 });

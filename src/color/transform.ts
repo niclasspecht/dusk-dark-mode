@@ -70,11 +70,11 @@ export function bgLightness(l: number, p: Palette): number {
  * light, since it sits on a surface that stays dark or colorful.
  */
 export function textLightness(l: number, p: Palette): number {
-  const muted = p.text - 0.21;
-  if (l <= 0.3) return p.text - (l / 0.3) * 0.03;
-  if (l <= 0.55) return lerp(p.text - 0.03, muted, (l - 0.3) / 0.25);
-  if (l <= 0.75) return muted - ((l - 0.55) / 0.2) * 0.07;
-  return lerp(muted - 0.07, p.text, (l - 0.75) / 0.25);
+  const muted = p.text - 0.15;
+  if (l <= 0.3) return p.text - (l / 0.3) * 0.025;
+  if (l <= 0.55) return lerp(p.text - 0.025, muted, (l - 0.3) / 0.25);
+  if (l <= 0.75) return muted - ((l - 0.55) / 0.2) * 0.05;
+  return lerp(muted - 0.05, p.text, (l - 0.75) / 0.25);
 }
 
 function mapBg(c: Oklch, p: Palette): Oklch {
@@ -86,7 +86,10 @@ function mapBg(c: Oklch, p: Palette): Oklch {
     return { l: c.l, c: p.tint, h: p.hue, a: c.a };
   }
   const v = vividness(c);
-  const vividL = c.l <= 0.7 ? c.l : 0.7 - (c.l - 0.7) * 0.4;
+  // Vivid fills (buttons, badges, banners) keep their punch; only the very
+  // brightest (signal yellow) come down a little. Text on them is fixed up
+  // per element where needed (content/contrast.ts).
+  const vividL = c.l <= 0.8 ? c.l : 0.8 - (c.l - 0.8) * 0.3;
   const l = lerp(bgLightness(c.l, p), vividL, v);
   return { l, ...chromaFor(c, p, 0.06, v), a: c.a };
 }
@@ -107,7 +110,7 @@ function mapRaised(c: Oklch, p: Palette): Oklch {
 
 function mapText(c: Oklch, p: Palette): Oklch {
   const w = smoothstep(0.04, 0.1, c.c);
-  const l = lerp(textLightness(c.l, p), clamp(c.l, 0.72, 0.88), w);
+  const l = lerp(textLightness(c.l, p), clamp(c.l, 0.75, 0.9), w);
   // Gray text gets only part of the theme tint, so it reads as white, not as a color.
   if (c.c < NEUTRAL_CHROMA) return { l, c: p.tint * 0.6, h: p.hue, a: c.a };
   return { l, ...chromaFor(c, p, 0.03, w), a: c.a };

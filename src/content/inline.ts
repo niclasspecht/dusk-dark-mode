@@ -1,6 +1,6 @@
 import type { Role } from '../color/transform.ts';
 import { mirrorCustomProperty, rewriteValue, type RewriteContext } from '../color/value.ts';
-import { PROP_ROLES } from './mirror.ts';
+import { backgroundRole, PROP_ROLES } from './mirror.ts';
 
 /**
  * Inline styles (style="background: #fff") and legacy color attributes
@@ -97,8 +97,9 @@ export class InlineStyler {
           }
           continue;
         }
-        const role = PROP_ROLES.get(prop);
+        let role = PROP_ROLES.get(prop);
         if (!role) continue;
+        if (role === 'bg' && prop.startsWith('background')) role = backgroundRole(style);
         if (!value) {
           pendingShorthand = true;
           continue;

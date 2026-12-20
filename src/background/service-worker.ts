@@ -1,4 +1,12 @@
-import type { FetchCssResponse, FetchImageResponse, Message, PageStatus } from '../shared/messages.ts';
+import type {
+  AnalyseImageResponse,
+  FetchCssResponse,
+  FetchImageResponse,
+  Message,
+  PageStatus,
+  RecolorImageResponse,
+} from '../shared/messages.ts';
+import { analyseImage, recolorImage } from './images.ts';
 import { DEFAULT_SETTINGS, hostKey, loadSettings, saveSettings } from '../shared/settings.ts';
 
 /**
@@ -53,11 +61,25 @@ async function fetchImage(url: string): Promise<string> {
 }
 
 chrome.runtime.onMessage.addListener(
-  (msg: Message, sender, respond: (r: FetchCssResponse | FetchImageResponse) => void) => {
+  (msg: Message, sender, respond: (r: FetchCssResponse | FetchImageResponse | AnalyseImageResponse | RecolorImageResponse) => void) => {
     if (sender.id !== chrome.runtime.id) return false;
     if (msg.type === 'fetch-css') {
       fetchCss(msg.url).then(
         (text) => respond({ ok: true, text }),
+        () => respond({ ok: false }),
+      );
+      return true;
+    }
+    if (msg.type === 'analyse-image') {
+      analyseImage(msg.url).then(
+        (m) => respond({ ok: true, ...m }),
+        () => respond({ ok: false }),
+      );
+      return true;
+    }
+    if (msg.type === 'recolor-image') {
+      recolorImage(msg.url, msg.palette, msg.mapLight).then(
+        (dataUrl) => respond({ ok: true, dataUrl }),
         () => respond({ ok: false }),
       );
       return true;

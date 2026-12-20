@@ -1,5 +1,5 @@
 import { hslToSrgb, oklchToRgb255, srgbToOklch } from './convert.ts';
-import { isColorFunction, isNamedColor } from './parse.ts';
+import { isColorFunction, isNamedColor, parseColor } from './parse.ts';
 import { decodeSvgDataUrl, DECORATION_SIZE, recolorSvg, svgDataUrl, svgSize } from './svg.ts';
 import { transformColorString, transformOklch, type Palette, type Role } from './transform.ts';
 
@@ -127,10 +127,58 @@ function rewriteFunction(name: string, inner: string, whole: string, role: Role,
     return roleName ? `var(${roleName}, var(${varName}${fb}))` : `var(${varName}${fb})`;
   }
   if (isColorFunction(lower)) {
-    const mapped = transformColorString(whole, role, ctx.palette);
+    const mapped = transformColorString(whole, role, ctx.palette) ?? withVarAlpha(lower, inner, role, ctx);
     if (mapped) return mapped;
   }
   return `${name}(${rewrite(inner, role, ctx)})`;
+}
+
+/**
+ * Tailwind 3 and similar write `rgb(255 255 255 / var(--tw-bg-opacity))`:
+ * the channels are concrete, only the alpha is a variable. Map the
+ * channels and keep the alpha expression.
+ */
+function withVarAlpha(name: string, inner: string, role: Role, ctx: RewriteContext): string | null {
+  if (!inner.includes('var(')) return null;
+  let channels: string;
+  let alpha: string;
+  const slash = topLevelIndex(inner, '/');
+  if (slash >= 0) {
+    channels = inner.slice(0, slash);
+    alpha = inner.slice(slash + 1).trim();
+  } else {
+    const parts = splitTopLevel(inner, ',');
+    if (parts.length !== 4) return null;
+    channels = parts.slice(0, 3).join(',');
+    alpha = parts[3].trim();
+  }
+  if (channels.includes('var(') || !alpha.includes('var(')) return null;
+  const base = parseColor(`${name}(${channels})`);
+  if (!base) return null;
+  const [r, g, b] = oklchToRgb255(transformOklch(base, role, ctx.palette));
+  return `rgb(${r} ${g} ${b} / ${rewrite(alpha, role, ctx)})`;
+}
+
+function topLevelIndex(s: string, ch: string): number {
+  let depth = 0;
+  for (let i = 0; i < s.length; i++) {
+    const c = s[i];
+    if (c === '(') depth++;
+    else if (c === ')') depth--;
+    else if (c === ch && depth === 0) return i;
+  }
+  return -1;
+}
+
+function splitTopLevel(s: string, sep: string): string[] {
+  const out: string[] = [];
+  let rest = s;
+  for (let i = topLevelIndex(rest, sep); i >= 0; i = topLevelIndex(rest, sep)) {
+    out.push(rest.slice(0, i));
+    rest = rest.slice(i + 1);
+  }
+  out.push(rest);
+  return out;
 }
 
 /**

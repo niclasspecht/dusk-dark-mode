@@ -1,0 +1,363 @@
+declare const __DEBUG__: boolean;
+import { formatColor, oklchToLinearSrgb, type Oklch } from '../color/convert.ts';
+import { parseColor } from '../color/parse.ts';
+import type { Palette } from '../color/transform.ts';
+
+/**
+ * Last line of defense for readability. Stylesheet mirroring maps every
+ * color on its own; it can't know that a light text color ends up on a
+ * bright yellow button, or that a link sits on a dark red banner. This pass
+ * looks at text where it is actually painted: for each piece of text it
+ * finds the surface behind it and, if text and surface don't contrast
+ * enough, switches the text to light or dark ink.
+ *
+ * It also turns dark buttons light: a black button on a white page is the
+ * most prominent control; kept black on a dark page it would disappear.
+ *
+ * Most text sits directly on the page background, where the mapping already
+ * guarantees contrast; those are skipped after a few cached style reads.
+ * Work runs at idle time in small slices.
+ */
+
+export const INK_ATTR = 'data-dusk-ink';
+
+/** Debug counters (read by the debug build only). */
+export const contrastStats = { contrastMs: 0, checks: 0 };
+export const BUTTON_ATTR = 'data-dusk-btn';
+
+/** WCAG relative luminance. */
+export function luminance(c: Oklch): number {
+  const [r, g, b] = oklchToLinearSrgb(c).map((v) => Math.min(1, Math.max(0, v)));
+  return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+}
+
+export function contrast(a: Oklch, b: Oklch): number {
+  const la = luminance(a);
+  const lb = luminance(b);
+  return (Math.max(la, lb) + 0.05) / (Math.min(la, lb) + 0.05);
+}
+
+/** Text over a translucent color: blend it onto the surface first. */
+function over(fg: Oklch, bg: Oklch): Oklch {
+  if (fg.a >= 0.99) return fg;
+  // Blending in OKLab is close enough for a contrast estimate.
+  const a = fg.a;
+  const toLab = (c: Oklch) => [c.l, c.c * Math.cos((c.h * Math.PI) / 180), c.c * Math.sin((c.h * Math.PI) / 180)];
+  const [l1, a1, b1] = toLab(fg);
+  const [l2, a2, b2] = toLab(bg);
+  const L = l1 * a + l2 * (1 - a);
+  const A = a1 * a + a2 * (1 - a);
+  const B = b1 * a + b2 * (1 - a);
+  return { l: L, c: Math.hypot(A, B), h: ((Math.atan2(B, A) * 180) / Math.PI + 360) % 360, a: 1 };
+}
+
+export interface Inks {
+  light: Oklch;
+  dark: Oklch;
+  button: Oklch;
+  buttonBorder: Oklch;
+}
+
+export function inks(p: Palette): Inks {
+  return {
+    light: { l: p.text, c: p.tint * 0.6, h: p.hue, a: 1 },
+    dark: { l: 0.2, c: p.tint, h: p.hue, a: 1 },
+    button: { l: Math.min(0.9, p.text - 0.04), c: p.tint, h: p.hue, a: 1 },
+    buttonBorder: { l: Math.min(0.9, p.text - 0.04), c: p.tint, h: p.hue, a: 1 },
+  };
+}
+
+export function contrastCss(p: Palette): string {
+  const k = inks(p);
+  return (
+    `[${INK_ATTR}=light]{color:${formatColor(k.light)}!important}` +
+    `[${INK_ATTR}=dark]{color:${formatColor(k.dark)}!important}` +
+    `[${BUTTON_ATTR}]{background-color:${formatColor(k.button)}!important;border-color:${formatColor(k.buttonBorder)}!important;color:${formatColor(k.dark)}!important}`
+  );
+}
+
+/** What a piece of text is painted on. */
+interface Surface {
+  el: Element;
+  color: Oklch;
+  /** The page background (or something indistinguishable from it): nothing to check. */
+  plain: boolean;
+}
+
+const SKIP_TAGS = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE', 'TEXTAREA', 'OPTION', 'TITLE', 'title', 'desc', 'style']);
+const OPAQUE = 0.9;
+const SLICE_MS = 8;
+const BUTTON_TAGS = new Set(['BUTTON', 'A', 'INPUT', 'SUMMARY', 'LABEL']);
+
+/** Parent in the rendered (flat) tree: slots and shadow hosts included. */
+function flatParent(el: Element): Element | null {
+  return el.assignedSlot ?? el.parentElement ?? ((el.getRootNode() as ShadowRoot).host || null);
+}
+
+export class ContrastFixer {
+  active = false;
+  /** Turn dark buttons light (synthesized theme only). */
+  buttons = true;
+  private getPalette: () => Palette;
+  private pending = new Set<Node>();
+  private scheduled = false;
+  /** Surface behind each element (null = image or unknown: leave alone). */
+  private surfaces = new WeakMap<Element, Surface | null>();
+  /** Text nodes already looked at. */
+  private done = new WeakSet<Text>();
+  /** Large images inside an element (to find text drawn over pictures). */
+  private images = new WeakMap<Element, DOMRect[]>();
+  /** Text over images, waiting for its original color (see readOriginal). */
+  private overImages: Element[] = [];
+  /**
+   * Reads the page's own text colors with Dusk's styles off (one batch, in
+   * a single task). Set by the content script.
+   */
+  readOriginal: ((els: Element[]) => (string | null)[]) | null = null;
+
+  constructor(getPalette: () => Palette) {
+    this.getPalette = getPalette;
+  }
+
+  scan(node: Node): void {
+    if (!this.active) return;
+    this.pending.add(node);
+    if (this.scheduled) return;
+    this.scheduled = true;
+    const idle = (fn: (d?: IdleDeadline) => void) =>
+      'requestIdleCallback' in window ? requestIdleCallback(fn, { timeout: 600 }) : setTimeout(fn, 60);
+    const run = (deadline?: IdleDeadline) => {
+      // Memoized surfaces are only trusted within one slice: components
+      // hydrate and pages restyle in between.
+      this.surfaces = new WeakMap();
+      this.images = new WeakMap();
+      const end = performance.now() + Math.max(SLICE_MS, deadline?.timeRemaining() ?? 0);
+      for (const node of this.pending) {
+        this.pending.delete(node);
+        let finished = true;
+        const t0 = performance.now();
+        try {
+          finished = this.process(node, end);
+        } catch (e) {
+          if (__DEBUG__) console.error('dusk contrast', e);
+        }
+        if (__DEBUG__) {
+          contrastStats.contrastMs += performance.now() - t0;
+          document.documentElement.dataset.duskContrast = JSON.stringify(contrastStats, (_k, v) => (typeof v === 'number' ? Math.round(v) : v));
+        }
+        if (!finished) {
+          // Out of time: put the rest of this subtree back for the next slice.
+          this.pending.add(node);
+          break;
+        }
+      }
+      // Reading original colors costs a style recalc with Dusk off and on
+      // again: do it once at the end of a scan, not per slice.
+      if (this.overImages.length && (!this.pending.size || this.overImages.length >= 200)) this.fixOverImages();
+      if (this.pending.size && this.active) idle(run);
+      else this.scheduled = false;
+    };
+    idle(run);
+  }
+
+  /**
+   * A host got its shadow root: its children are now slotted and painted
+   * somewhere else, so look at them again.
+   */
+  rescan(host: Node): void {
+    if (!this.active) return;
+    if (host instanceof Text) {
+      this.done.delete(host);
+      if (host.parentNode) this.scan(host.parentNode);
+      return;
+    }
+    const walker = document.createTreeWalker(host, NodeFilter.SHOW_TEXT);
+    for (let t = walker.nextNode(); t; t = walker.nextNode()) this.done.delete(t as Text);
+    this.scan(host);
+  }
+
+  /** Content moved into a slot (components render their template after attaching). */
+  slotChanged(slot: HTMLSlotElement): void {
+    for (const n of slot.assignedNodes({ flatten: true })) this.rescan(n);
+  }
+
+  /** Colors changed (theme, sliders): look at everything again. */
+  reset(roots: Iterable<Document | ShadowRoot>): void {
+    this.surfaces = new WeakMap();
+    this.done = new WeakSet();
+    for (const root of roots) {
+      root.querySelectorAll(`[${INK_ATTR}],[${BUTTON_ATTR}]`).forEach((el) => {
+        el.removeAttribute(INK_ATTR);
+        el.removeAttribute(BUTTON_ATTR);
+      });
+      this.scan(root);
+    }
+  }
+
+  clear(roots: Iterable<Document | ShadowRoot>): void {
+    this.active = false;
+    this.pending.clear();
+    this.surfaces = new WeakMap();
+    this.done = new WeakSet();
+    for (const root of roots) {
+      root.querySelectorAll(`[${INK_ATTR}],[${BUTTON_ATTR}]`).forEach((el) => {
+        el.removeAttribute(INK_ATTR);
+        el.removeAttribute(BUTTON_ATTR);
+      });
+    }
+  }
+
+  /** Returns false when the time slice ran out before the subtree was done. */
+  private process(node: Node, end: number): boolean {
+    if (!this.active || !node.isConnected) return true;
+    const walker = document.createTreeWalker(node, NodeFilter.SHOW_TEXT);
+    let count = 0;
+    for (let t = walker.nextNode(); t; t = walker.nextNode()) {
+      // Slotted text inherits from (and is painted inside) its slot.
+      const el = (t as Text).assignedSlot ?? t.parentElement;
+      if (!el || this.done.has(t as Text) || SKIP_TAGS.has(el.tagName)) continue;
+      if (!t.nodeValue || !t.nodeValue.trim()) continue;
+      this.done.add(t as Text);
+      this.check(el);
+      if (++count % 32 === 0 && performance.now() > end) return false;
+    }
+    return true;
+  }
+
+  private check(el: Element): void {
+    if (__DEBUG__) contrastStats.checks++;
+    const surface = this.surfaceOf(el);
+    // On a picture (background image, or an <img> under the text) the page
+    // chose its text color for that picture: restore light vs dark from the original.
+    if (!surface || (surface.plain && this.overImage(el, surface.el))) {
+      this.overImages.push(el);
+      return;
+    }
+    if (surface.plain) return;
+    const cs = getComputedStyle(el);
+    const fg = parseColor(cs.color);
+    if (!fg || fg.a === 0) return;
+    const text = over(fg, surface.color);
+    const ratio = contrast(text, surface.color);
+    const size = parseFloat(cs.fontSize) || 16;
+    const large = size >= 24 || (size >= 18.6 && parseInt(cs.fontWeight) >= 600);
+    // White text on a vivid button is the designer's choice; keep it unless
+    // it really can't be read. Colored text on colored surfaces needs more.
+    const vividSurface = surface.color.c >= 0.08;
+    // A bit above the WCAG minimum (4.5): pale text on tinted bars passes
+    // the formula but still reads poorly on a dark screen.
+    // On saturated surfaces anything but (near) white text reads worse than
+    // the numbers say, so those need more.
+    const whiteOnVivid = vividSurface && text.c < 0.05 && text.l > 0.85;
+    const needed = whiteOnVivid ? 2.3 : vividSurface ? (large ? 4.5 : 7) : large ? 3.5 : 5.5;
+    if (ratio >= needed) return;
+    const k = inks(this.getPalette());
+    const ink = contrast(k.light, surface.color) >= contrast(k.dark, surface.color) ? 'light' : 'dark';
+    el.setAttribute(INK_ATTR, ink);
+  }
+
+  /** Is an image painted under this element's text (between it and its surface)? */
+  private overImage(el: Element, surfaceEl: Element): boolean {
+    let rect: DOMRect | null = null;
+    let cur = flatParent(el);
+    for (let depth = 0; cur && cur !== surfaceEl && depth < 8; depth++, cur = flatParent(cur)) {
+      let imgs = this.images.get(cur);
+      if (!imgs) {
+        imgs = [];
+        const found = cur.querySelectorAll('img, video, picture > source + img');
+        for (let i = 0; i < found.length && i < 6; i++) {
+          const r = found[i].getBoundingClientRect();
+          if (r.width * r.height >= 4000) imgs.push(r);
+        }
+        this.images.set(cur, imgs);
+      }
+      if (!imgs.length) continue;
+      rect ??= el.getBoundingClientRect();
+      const x = rect.left + rect.width / 2;
+      const y = rect.top + rect.height / 2;
+      if (imgs.some((r) => x >= r.left && x <= r.right && y >= r.top && y <= r.bottom)) return true;
+    }
+    return false;
+  }
+
+  private fixOverImages(): void {
+    const els = this.overImages;
+    this.overImages = [];
+    if (!this.readOriginal) return;
+    const originals = this.readOriginal(els);
+    // Read everything first, then write: interleaving would force a style recalc per element.
+    const now = els.map((el) => (el.isConnected ? parseColor(getComputedStyle(el).color) : null));
+    els.forEach((el, i) => {
+      const orig = originals[i] && parseColor(originals[i]!);
+      const cur = now[i];
+      if (!orig || !cur || orig.a < 0.3) return;
+      const wantLight = orig.l >= 0.6;
+      if (wantLight !== cur.l >= 0.6) el.setAttribute(INK_ATTR, wantLight ? 'light' : 'dark');
+    });
+  }
+
+  /** The nearest opaque background behind an element, memoized along the way. */
+  private surfaceOf(el: Element): Surface | null {
+    const chain: Element[] = [];
+    let cur: Element | null = el;
+    let found: Surface | null | undefined;
+    while (cur) {
+      const memo = this.surfaces.get(cur);
+      if (memo !== undefined) {
+        found = memo;
+        break;
+      }
+      chain.push(cur);
+      const own = this.ownSurface(cur);
+      if (own !== undefined) {
+        found = own;
+        break;
+      }
+      cur = flatParent(cur);
+    }
+    if (found === undefined) found = null;
+    for (const c of chain) this.surfaces.set(c, found);
+    return found;
+  }
+
+  /** undefined = transparent (look further up), null = image/unknown. */
+  private ownSurface(el: Element): Surface | null | undefined {
+    if (el === document.documentElement || el === document.body) {
+      const p = this.getPalette();
+      return { el, color: { l: p.base, c: p.tint, h: p.hue, a: 1 }, plain: true };
+    }
+    if (el.tagName === 'IMG' || el.tagName === 'VIDEO' || el.tagName === 'CANVAS' || el.tagName === 'svg') return null;
+    const cs = getComputedStyle(el);
+    if (cs.backgroundImage !== 'none' && cs.backgroundImage.includes('url(')) return null;
+    const c = parseColor(cs.backgroundColor);
+    if (!c || c.a < OPAQUE || parseFloat(cs.opacity) < OPAQUE) return undefined;
+    const p = this.getPalette();
+    let color = c;
+    if (this.buttons && this.isDarkButton(el, cs, c, p) && this.standsOut(el, c)) {
+      el.setAttribute(BUTTON_ATTR, '');
+      color = inks(p).button;
+    }
+    const plain = Math.abs(color.l - p.base) < 0.07 && color.c < 0.04;
+    return { el, color, plain };
+  }
+
+  /** Darker than what it sits on (not a dark control inside a dark header bar). */
+  private standsOut(el: Element, c: Oklch): boolean {
+    const parent = flatParent(el);
+    const behind = parent ? this.surfaceOf(parent) : null;
+    return !!behind && behind.color.l - c.l >= 0.03;
+  }
+
+  /**
+   * A small clickable box that ended up darker than the page: it was a
+   * dark (often black) button on the light page. Native dark themes show
+   * those as light buttons.
+   */
+  private isDarkButton(el: Element, cs: CSSStyleDeclaration, c: Oklch, p: Palette): boolean {
+    if (c.c >= 0.04 || c.l > p.base - 0.02) return false;
+    const clickable = BUTTON_TAGS.has(el.tagName) || el.getAttribute('role') === 'button' || cs.cursor === 'pointer';
+    if (!clickable) return false;
+    const r = el.getBoundingClientRect();
+    return r.height > 0 && r.height <= 72 && r.width <= 480;
+  }
+}

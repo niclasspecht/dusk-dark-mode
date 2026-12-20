@@ -1,8 +1,9 @@
-import { formatColor, oklchToRgb255, srgbToOklch } from '../color/convert.ts';
+import { formatColor } from '../color/convert.ts';
+import { classify, MAX_RECOLOR_PIXELS, recolorPixels, SIZE, type Measure } from '../color/pixels.ts';
 import { parseColor } from '../color/parse.ts';
 import { decodeSvgDataUrl, recolorSvg, svgDataUrl } from '../color/svg.ts';
 import { transformArt, type Palette } from '../color/transform.ts';
-import type { FetchImageResponse, Message } from '../shared/messages.ts';
+import type { AnalyseImageResponse, FetchImageResponse, Message, RecolorImageResponse } from '../shared/messages.ts';
 
 /**
  * Makes images fit a dark page without touching photos:
@@ -25,25 +26,18 @@ import type { FetchImageResponse, Message } from '../shared/messages.ts';
 
 export const IMAGE_ATTR = 'data-dusk-img';
 
-export type Kind = 'invert' | 'recolor' | 'light' | 'tile' | 'keep';
-
-export interface Measure {
-  kind: Kind;
-  /** Share of the ink that is dark (neutral or colored). */
-  dark: number;
-}
+export { classify, recolorPixels, type Kind, type Measure } from '../color/pixels.ts';
 
 interface Analysis extends Measure {
   /** SVG source, for crisp recoloring. */
   svg?: string;
   /** Drawable raster source with readable pixels. */
   raster?: CanvasImageSource & { width: number; height: number };
+  /** Analysed (and recolored) by the service worker, by URL. */
+  remote?: { url: string; width: number; height: number };
 }
 
-const SIZE = 96;
 const MAX_IMAGES = 600;
-/** Recolor rasters up to this many pixels; larger ones aren't logos. */
-const MAX_RECOLOR_PIXELS = 1024 * 1024;
 const OPAQUE_FORMAT = /\.(jpe?g|avif)(\?|#|$)|^data:image\/(jpeg|avif)/i;
 const SVG_URL = /\.svg(\?|#|$)|^data:image\/svg/i;
 
@@ -173,7 +167,11 @@ export class ImageFixer {
       case 'invert':
         return 'invert';
       case 'tile':
-        return backdropWasLight(img, this.getPalette()) ? 'tile' : null;
+        if (!backdropWasLight(img, this.getPalette())) return null;
+        // Logos (small or banner-shaped) look native recolored, like their
+        // dark-mode variants; tiles are for product photos.
+        if (isLogoSized(img)) return (await this.recolored(img, src, a, false)) ?? 'tile';
+        return 'tile';
       case 'light':
         if (!backdropWasLight(img, this.getPalette())) return null;
         return this.recolored(img, src, a, true);
@@ -206,16 +204,20 @@ export class ImageFixer {
       if (m.kind === 'tile') m.kind = 'recolor';
       return { ...m, svg };
     }
+    if (/^https?:/.test(src)) {
+      // Decoding and counting pixels happens in the service worker, off this thread.
+      const res = (await chrome.runtime.sendMessage({ type: 'analyse-image', url: src } satisfies Message)) as AnalyseImageResponse;
+      if (!res?.ok || !res.kind) return null;
+      return { kind: res.kind, dark: res.dark ?? 0, remote: { url: src, width: res.width ?? 0, height: res.height ?? 0 } };
+    }
     if (img) {
       try {
         return { ...classify(this.pixels(img, img.naturalWidth, img.naturalHeight)), raster: img };
       } catch {
-        // Tainted canvas: cross-origin image. Fetch the bytes through the extension.
+        // Tainted canvas (blob: from another origin): nothing more to do.
       }
     }
-    const bitmap = await this.fetchBitmap(src);
-    if (!bitmap) return null;
-    return { ...classify(this.pixels(bitmap, bitmap.width, bitmap.height)), raster: bitmap };
+    return null;
   }
 
   private async fetchData(src: string): Promise<string | null> {
@@ -227,16 +229,6 @@ export class ImageFixer {
   private async fetchText(src: string): Promise<string | null> {
     const data = await this.fetchData(src);
     return data ? decodeSvgDataUrl(data) : null;
-  }
-
-  private async fetchBitmap(src: string): Promise<ImageBitmap | null> {
-    const data = await this.fetchData(src);
-    if (!data) return null;
-    const comma = data.indexOf(',');
-    const bin = atob(data.slice(comma + 1));
-    const type = data.slice(5, data.indexOf(';'));
-    // A Blob decodes without any network request, so the page's CSP can't block it.
-    return createImageBitmap(new Blob([Uint8Array.from(bin, (c) => c.charCodeAt(0))], { type }));
   }
 
   private context(w: number, h: number): CanvasRenderingContext2D {
@@ -274,6 +266,18 @@ export class ImageFixer {
     let density = 1;
     if (a.svg) {
       url = svgDataUrl(recolorSvg(a.svg, p, { mapLight }));
+    } else if (a.remote) {
+      const { width, height } = a.remote;
+      if (!width || !height || width * height > MAX_RECOLOR_PIXELS) return null;
+      const res = (await chrome.runtime.sendMessage({
+        type: 'recolor-image',
+        url: a.remote.url,
+        palette: p,
+        mapLight,
+      } satisfies Message)) as RecolorImageResponse;
+      if (!res?.ok || !res.dataUrl) return null;
+      url = res.dataUrl;
+      if (img.naturalWidth) density = width / img.naturalWidth;
     } else if (a.raster) {
       const r = a.raster;
       const w = r instanceof HTMLImageElement ? r.naturalWidth : r.width;
@@ -304,25 +308,6 @@ function decode(url: string): Promise<HTMLImageElement> {
   return img.decode().then(() => img);
 }
 
-/** Recolor RGBA pixels in place with transformArt (alpha kept). */
-export function recolorPixels(data: Uint8ClampedArray, p: Palette, mapLight: boolean): void {
-  const cache = new Map<number, number>();
-  for (let i = 0; i < data.length; i += 4) {
-    if (data[i + 3] === 0) continue;
-    const key = (data[i] << 16) | (data[i + 1] << 8) | data[i + 2];
-    let rgb = cache.get(key);
-    if (rgb === undefined) {
-      const c = srgbToOklch(data[i] / 255, data[i + 1] / 255, data[i + 2] / 255);
-      const [r, g, b] = oklchToRgb255(transformArt(c, p, mapLight));
-      rgb = (r << 16) | (g << 8) | b;
-      cache.set(key, rgb);
-    }
-    data[i] = rgb >> 16;
-    data[i + 1] = (rgb >> 8) & 255;
-    data[i + 2] = rgb & 255;
-  }
-}
-
 /**
  * Was the surface behind an element light before Dusk darkened it? Light
  * surfaces end up at or above the palette base, while surfaces that were
@@ -341,53 +326,10 @@ export function backdropWasLight(el: Element, p: Palette): boolean {
   return true;
 }
 
-/**
- * Sort an image by what it shows. Pixels are weighted by opacity: thin
- * strokes downscaled to 96 px become half-transparent but still count.
- */
-export function classify(data: Uint8ClampedArray): Measure {
-  let transparent = 0;
-  let ink = 0;
-  let darkNeutral = 0;
-  let darkColor = 0;
-  let lightNeutral = 0;
-  let opaque = 0;
-  const buckets = new Map<number, number>();
-  const total = data.length / 4;
-  for (let i = 0; i < data.length; i += 4) {
-    const a = data[i + 3];
-    if (a < 26) {
-      transparent++;
-      continue;
-    }
-    const w = a / 255;
-    ink += w;
-    const r = data[i];
-    const g = data[i + 1];
-    const b = data[i + 2];
-    const luma = (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255;
-    const sat = (Math.max(r, g, b) - Math.min(r, g, b)) / 255;
-    if (sat < 0.15) {
-      if (luma < 0.4) darkNeutral += w;
-      else if (luma > 0.8) lightNeutral += w;
-    } else if (luma < 0.3) darkColor += w;
-    if (a > 230) {
-      opaque++;
-      const key = ((r >> 4) << 8) | ((g >> 4) << 4) | (b >> 4);
-      buckets.set(key, (buckets.get(key) ?? 0) + 1);
-    }
-  }
-  const dark = ink > 0 ? (darkNeutral + darkColor) / ink : 0;
-  if (ink < 8 || transparent / total < 0.12) return { kind: 'keep', dark };
-  // Artwork is made of a few flat colors; photos of many shades.
-  const top = [...buckets.values()].sort((x, y) => y - x).slice(0, 4).reduce((s, n) => s + n, 0);
-  // Thin strokes (small text) have hardly any fully opaque pixels: that's artwork too.
-  const flat = opaque < ink * 0.3 || top / opaque >= 0.6;
-  if (flat) {
-    if (darkNeutral / ink >= 0.85) return { kind: 'invert', dark };
-    if (dark >= 0.2) return { kind: 'recolor', dark };
-    if (lightNeutral / ink >= 0.6) return { kind: 'light', dark };
-    return { kind: 'keep', dark };
-  }
-  return { kind: dark >= 0.4 ? 'tile' : 'keep', dark };
+/** Small or wide-and-short images: logos and wordmarks rather than photos. */
+function isLogoSized(img: HTMLImageElement): boolean {
+  const w = img.naturalWidth;
+  const h = img.naturalHeight;
+  if (!w || !h) return false;
+  return h <= 96 || (w / h >= 2.5 && h <= 160);
 }

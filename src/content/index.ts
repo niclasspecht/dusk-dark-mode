@@ -13,6 +13,7 @@ import {
   type Settings,
 } from '../shared/settings.ts';
 import { documentBrightShare, sampleViewport, type Sample } from './detect.ts';
+import { ContrastFixer, contrastCss } from './contrast.ts';
 import { ICON_CSS, IconFixer } from './icons.ts';
 import { imageCss, ImageFixer } from './images.ts';
 import { INLINE_ATTRIBUTES, InlineStyler } from './inline.ts';
@@ -75,6 +76,8 @@ const base = new CSSStyleSheet();
 const art = new CSSStyleSheet();
 const images = new ImageFixer(() => ctx.palette);
 const icons = new IconFixer(images);
+const contrast = new ContrastFixer(() => ctx.palette);
+contrast.readOriginal = (els) => withoutDuskStyles(() => els.map((el) => (el.isConnected ? getComputedStyle(el).color : null)));
 const docScope = new Scope(registry, document, [base, art, images.sheet]);
 const inline = new InlineStyler(getCtx);
 const rootSwitch = new RootSwitch();
@@ -108,12 +111,17 @@ function registerShadow(root: ShadowRoot): void {
   shadowScopes.set(root, scope);
   shadowRefs.add(new WeakRef(scope));
   observer.observe(root, OBSERVE);
+  root.addEventListener('slotchange', (e) => {
+    if (mode !== 'off' && e.target instanceof HTMLSlotElement) contrast.slotChanged(e.target);
+  });
   if (mode !== 'off') {
     syncScope(scope);
     if (mode === 'transform') {
       inline.processTree(root);
       images.scan(root);
     }
+    contrast.scan(root);
+    contrast.rescan(root.host);
   }
   findShadows(root);
 }
@@ -200,6 +208,7 @@ function artCss(): string {
     css += `:where(svg:not([fill])){fill:${text}}`;
     css += imageCss(ctx.palette) + ICON_CSS;
   }
+  if (mode !== 'off') css += contrastCss(ctx.palette);
   if (settings.imageDim > 0) css += `:where(img,video){filter:brightness(${1 - settings.imageDim / 100})}`;
   return css;
 }
@@ -226,6 +235,7 @@ function apply(next: ActiveMode, switchKey: string | null = null): void {
       images.clear(roots());
       icons.clear(roots());
     }
+    contrast.clear(roots());
   } else {
     refreshBase();
     if (prev === 'off') findShadows(document);
@@ -246,6 +256,13 @@ function apply(next: ActiveMode, switchKey: string | null = null): void {
       images.clear(roots());
       icons.clear(roots());
     }
+    // Readability pass in both modes; dark buttons are only turned light in
+    // the synthesized theme (a site's own dark theme decides that itself).
+    contrast.buttons = next === 'transform';
+    if (!contrast.active) {
+      contrast.active = true;
+      for (const root of roots()) contrast.scan(root);
+    } else if (next !== prev) contrast.reset(roots());
   }
   observer.takeRecords();
 }
@@ -260,6 +277,7 @@ function refreshPalette(): void {
     inline.refresh(roots());
     images.reset(roots());
   }
+  contrast.reset(roots());
   observer.takeRecords();
 }
 
@@ -282,6 +300,31 @@ function setState(next: ActiveMode, why: StatusReason, measuredAnchor: number, s
   ) {
     saved = decision;
     chrome.storage.local.set({ [cacheKey]: decision }).catch(() => {});
+  }
+}
+
+// --- See-through frames ---------------------------------------------------------
+// Chromium paints an opaque canvas behind an iframe whose color scheme
+// differs from the page around it. A transparent frame (consent dialogs,
+// widgets) that Dusk leaves alone keeps the light scheme, so on a darkened
+// page it would get a white backdrop: a gray haze over the page. Inside a
+// frame, prefers-color-scheme reports the scheme of the <iframe> element,
+// so the frame can tell that its surroundings are dark and match them.
+
+const parentScheme = new CSSStyleSheet();
+parentScheme.replaceSync(':root{color-scheme:dark}');
+registry.own(parentScheme);
+
+function matchParentScheme(seeThrough: boolean): void {
+  if (isTop) return;
+  const on =
+    seeThrough &&
+    systemDark.matches &&
+    !getComputedStyle(document.documentElement).colorScheme.includes('dark');
+  const has = document.adoptedStyleSheets.includes(parentScheme);
+  if (on && !has) document.adoptedStyleSheets = [...document.adoptedStyleSheets, parentScheme];
+  else if (!on && has && (!seeThrough || !systemDark.matches)) {
+    document.adoptedStyleSheets = document.adoptedStyleSheets.filter((s) => s !== parentScheme);
   }
 }
 
@@ -438,8 +481,11 @@ function evaluateNow(): void {
   // Mostly bare page background: the app may still be rendering, look again later.
   unsettled = sample.canvasShare > 0.7;
   if (siteMode === 'auto' && !isBright(sample)) {
-    return setState('off', 'dark', sample.anchor);
+    setState('off', 'dark', sample.anchor);
+    matchParentScheme(sample.canvas === null);
+    return;
   }
+  matchParentScheme(false);
   const brandMoved = (sample.brandHue === null) !== (brand === null) || hueDistance(sample.brandHue ?? 0, brand ?? 0) > 8;
   if (brandMoved) brand = sample.brandHue;
   if (Math.abs(sample.anchor - anchor) > 0.01 || (brandMoved && THEMES[settings.theme]?.adaptive)) {
@@ -480,6 +526,7 @@ const observer = new MutationObserver((records) => {
           images.scan(n);
           icons.scan(n);
         }
+        if (active) contrast.scan(n);
       }
       for (const n of r.removedNodes) if (isStyleNode(n)) changed.add(scopeOf(r.target));
     } else if (r.attributeName === 'media' || r.attributeName === 'disabled' || r.attributeName === 'rel') {

@@ -1,3 +1,6 @@
+import type { Kind } from '../color/pixels.ts';
+import type { Palette } from '../color/transform.ts';
+
 /** What the content script is currently doing on a page. */
 export type ActiveMode = 'off' | 'transform' | 'native';
 
@@ -24,7 +27,22 @@ export interface PageStatus {
 export type Message =
   | { type: 'get-status' }
   | { type: 'fetch-css'; url: string }
-  | { type: 'fetch-image'; url: string };
+  | { type: 'fetch-image'; url: string }
+  | { type: 'analyse-image'; url: string }
+  | { type: 'recolor-image'; url: string; palette: Palette; mapLight: boolean };
+
+export interface AnalyseImageResponse {
+  ok: boolean;
+  kind?: Kind;
+  dark?: number;
+  width?: number;
+  height?: number;
+}
+
+export interface RecolorImageResponse {
+  ok: boolean;
+  dataUrl?: string;
+}
 
 export interface FetchCssResponse {
   ok: boolean;
