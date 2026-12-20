@@ -336,3 +336,21 @@ test('prefixed theme classes count as switches', async () => {
   assert.equal(classThemeKey('.darkened'), null);
   assert.equal(classThemeKey('.btn-dark'), null);
 });
+
+test('a background shorthand that is only a color variable becomes background-color', async () => {
+  const { colorOnlyBackgrounds } = await import('../src/content/sheets.ts');
+  assert.equal(
+    colorOnlyBackgrounds('.a{background:var(--bg,#FFF);background-image:url(x.svg)}'),
+    '.a{background-color:var(--bg,#FFF);background-image:url(x.svg)}',
+  );
+  assert.equal(colorOnlyBackgrounds('.b{background:var(--bg) no-repeat}'), '.b{background:var(--bg) no-repeat}');
+  assert.equal(colorOnlyBackgrounds('.c{background:var(--x, url(a.png))}'), '.c{background:var(--x, url(a.png))}');
+});
+
+test('relative url()s from a CDN stylesheet become absolute', async () => {
+  const { absoluteUrls } = await import('../src/content/sheets.ts');
+  const base = 'https://cdn.example/style/day/a.css';
+  assert.equal(absoluteUrls('.h{background-image:url("../../img/x.svg")}', base), '.h{background-image:url("https://cdn.example/img/x.svg")}');
+  assert.equal(absoluteUrls('.h{background:url(data:image/png;base64,AA)}', base), '.h{background:url(data:image/png;base64,AA)}');
+  assert.equal(absoluteUrls('.h{mask:url(#m)}', base), '.h{mask:url(#m)}');
+});

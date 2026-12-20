@@ -53,7 +53,7 @@ export interface RemoteMeasure extends Measure {
 // publish it under a new URL, and entries expire after a week anyway.
 
 const TTL = 7 * 24 * 3600 * 1000;
-const ANALYSIS_KEY = 'imageAnalysis';
+const ANALYSIS_KEY = 'imageAnalysis2';
 const MAX_ANALYSES = 3000;
 const RECOLOR_CACHE = 'dusk-recolor-v1';
 

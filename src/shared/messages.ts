@@ -35,6 +35,7 @@ export interface AnalyseImageResponse {
   ok: boolean;
   kind?: Kind;
   dark?: number;
+  light?: number;
   width?: number;
   height?: number;
 }

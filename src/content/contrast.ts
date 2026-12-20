@@ -144,6 +144,7 @@ export class ContrastFixer {
       // hydrate and pages restyle in between.
       this.surfaces = new WeakMap();
       this.images = new WeakMap();
+      this.veils = new WeakMap();
       const end = performance.now() + Math.max(SLICE_MS, deadline?.timeRemaining() ?? 0);
       for (const node of this.pending) {
         this.pending.delete(node);
@@ -240,7 +241,10 @@ export class ContrastFixer {
       this.overImages.push(el);
       return;
     }
-    if (surface.plain) return;
+    // On Dusk's own background, Dusk's text colors apply and are fine. Under a
+    // site's own dark theme they don't: widgets the theme forgot (consent
+    // dialogs) keep dark text on the now dark surfaces.
+    if (surface.plain && this.buttons) return;
     const cs = getComputedStyle(el);
     const fg = parseColor(cs.color);
     if (!fg || fg.a === 0) return;
@@ -279,13 +283,28 @@ export class ContrastFixer {
         }
         this.images.set(cur, imgs);
       }
-      if (!imgs.length) continue;
-      rect ??= el.getBoundingClientRect();
-      const x = rect.left + rect.width / 2;
-      const y = rect.top + rect.height / 2;
-      if (imgs.some((r) => x >= r.left && x <= r.right && y >= r.top && y <= r.bottom)) return true;
+      if (imgs.length) {
+        rect ??= el.getBoundingClientRect();
+        const x = rect.left + rect.width / 2;
+        const y = rect.top + rect.height / 2;
+        if (imgs.some((r) => x >= r.left && x <= r.right && y >= r.top && y <= r.bottom)) return true;
+      }
+      // A mostly opaque veil (frosted caption bars on teaser photos) hides
+      // whatever picture lies further back: the text sits on the veil.
+      if (this.isVeil(cur)) return false;
     }
     return false;
+  }
+
+  private veils = new WeakMap<Element, boolean>();
+  private isVeil(el: Element): boolean {
+    let v = this.veils.get(el);
+    if (v === undefined) {
+      const bg = parseColor(getComputedStyle(el).backgroundColor);
+      v = !!bg && bg.a >= 0.6;
+      this.veils.set(el, v);
+    }
+    return v;
   }
 
   private fixOverImages(): void {

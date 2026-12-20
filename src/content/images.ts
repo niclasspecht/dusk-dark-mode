@@ -209,7 +209,7 @@ export class ImageFixer {
       // Decoding and counting pixels happens in the service worker, off this thread.
       const res = (await chrome.runtime.sendMessage({ type: 'analyse-image', url: src } satisfies Message)) as AnalyseImageResponse;
       if (!res?.ok || !res.kind) return null;
-      return { kind: res.kind, dark: res.dark ?? 0, remote: { url: src, width: res.width ?? 0, height: res.height ?? 0 } };
+      return { kind: res.kind, dark: res.dark ?? 0, light: res.light, remote: { url: src, width: res.width ?? 0, height: res.height ?? 0 } };
     }
     if (img) {
       try {

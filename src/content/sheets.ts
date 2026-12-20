@@ -30,6 +30,8 @@ interface Entry {
   generation: number;
   /** Used by several identical component stylesheets. */
   shared?: boolean;
+  /** URL of the source sheet, when its relative url()s don't resolve against the document. */
+  base: string | null;
 }
 
 /** Debug counters (read by the debug build only). */
@@ -76,9 +78,13 @@ export class SheetRegistry {
     return src.wrappers.join('|') + '\u0000' + text;
   }
 
+  /** Where fetched copies of cross-origin sheets came from. */
+  private base = new WeakMap<CSSStyleSheet, string>();
+
   private newEntry(src: Source): Entry {
     const entry: Entry = {
-      mirror: new CSSStyleSheet({ baseURL: src.sheet.href ?? document.baseURI }),
+      mirror: new CSSStyleSheet(),
+      base: this.base.get(src.sheet) ?? src.sheet.href ?? null,
       data: null,
       applied: null,
       ruleCount: -1,
@@ -175,7 +181,8 @@ export class SheetRegistry {
         }
       }
       const sheet = new CSSStyleSheet({ baseURL: url });
-      sheet.replaceSync(res.text.replace(/@import[^;]*;/g, ''));
+      this.base.set(sheet, url); // constructed sheets have no href
+      sheet.replaceSync(colorOnlyBackgrounds(res.text.replace(/@import[^;]*;/g, '')));
       result.push(sheet);
       return result;
     };
@@ -239,7 +246,8 @@ export class SheetRegistry {
       }
     }
     if (this.mode) {
-      const text = this.mode === 'native' ? entry.data!.native : entry.data!.transform;
+      let text = this.mode === 'native' ? entry.data!.native : entry.data!.transform;
+      if (entry.base && text.includes('url(')) text = absoluteUrls(text, entry.base);
       if (text !== entry.applied) {
         try {
           entry.mirror.replaceSync(text);
@@ -349,4 +357,35 @@ export class Scope {
     if (this.order.some((s, i) => s !== tail[i])) return true;
     return Array.from(this.root.styleSheets).some((s) => !this.registry.isOurs(s) && this.registry.changed(s));
   }
+}
+
+/**
+ * `background: var(--token, #fff); background-image: url(…)` leaves the
+ * color unreadable through the CSSOM: a shorthand holding var() can only be
+ * read back as a whole, and the later longhand breaks that up. When the
+ * shorthand is nothing but a variable with a plain color fallback, it only
+ * sets a color, so write it as `background-color` (same result) and the
+ * color can be mapped like any other.
+ */
+export function colorOnlyBackgrounds(css: string): string {
+  return css.replace(
+    /([{;]\s*)background\s*:\s*(var\(\s*--[\w-]+\s*,\s*(?:#[0-9a-f]{3,8}|[a-z]+|rgba?\([^()]*\)|hsla?\([^()]*\))\s*\))\s*(!important\s*)?(?=[;}])/gi,
+    (_, pre, value, imp) => `${pre}background-color:${value}${imp ? ' !important' : ''}`,
+  );
+}
+
+/**
+ * Chromium resolves url()s in constructed sheets against the document, not
+ * the sheet's baseURL. Declarations copied from a sheet elsewhere (a CDN)
+ * would point at the wrong server, so make relative ones absolute.
+ */
+export function absoluteUrls(css: string, base: string): string {
+  return css.replace(/url\(\s*(["']?)([^"')]*)\1\s*\)/g, (whole, _q, ref: string) => {
+    if (!ref || /^(data:|[a-z][\w+.-]*:|#|\/\/)/i.test(ref)) return whole;
+    try {
+      return `url("${new URL(ref, base).href}")`;
+    } catch {
+      return whole;
+    }
+  });
 }

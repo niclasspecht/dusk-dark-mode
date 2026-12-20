@@ -10,6 +10,8 @@ import { parseColor } from '../color/parse.ts';
 export interface Sample {
   /** Share of sampled points with a bright background, 0..1 */
   lightRatio: number;
+  /** Share of measured points where the page canvas (html/body background) shows through. */
+  canvasSeen: number;
   /** Typical lightness (OKLCH) of the bright background, used as the mapping anchor. */
   anchor: number;
   /** Number of points that could be judged. */
@@ -26,6 +28,13 @@ export interface Sample {
 
 /** OKLCH lightness from which a background counts as bright (#c4c4c4 ≈ 0.82). */
 const BRIGHT = 0.82;
+/** Light-ish surfaces (pale brand blues, light grays) count partly towards a bright page. */
+const MEDIUM = 0.66;
+
+/** How much a surface of this lightness counts as bright: 0 below MEDIUM, 1 from BRIGHT. */
+export function brightness(l: number): number {
+  return l >= BRIGHT ? 1 : l <= MEDIUM ? 0 : (l - MEDIUM) / (BRIGHT - MEDIUM);
+}
 const COLS = 7;
 const ROWS = 6;
 
@@ -125,12 +134,14 @@ export function sampleViewport(originalBackground?: (el: Element) => string | nu
   const scheme = getComputedStyle(document.documentElement).colorScheme;
   const values: number[] = [];
   let canvasHits = 0;
+  let canvasSeen = 0;
   if (width > 0 && height > 0) {
     for (let r = 0; r < ROWS; r++) {
       for (let c = 0; c < COLS; c++) {
         const x = ((c + 0.5) / COLS) * width;
         const y = ((r + 0.5) / ROWS) * height;
         let l: number | null = canvas;
+        let fromCanvas = true;
         let media = false;
         const stack = document.elementsFromPoint(x, y);
         // Nothing but <html>/<body> at this spot: no content rendered here (yet).
@@ -143,11 +154,15 @@ export function sampleViewport(originalBackground?: (el: Element) => string | nu
           }
           if (hit) {
             l = hit.l;
+            fromCanvas = false;
             break;
           }
         }
         if (bare) canvasHits++;
-        if (!media && l !== null) values.push(l);
+        if (!media && l !== null) {
+          values.push(l);
+          if (fromCanvas) canvasSeen++;
+        }
       }
     }
   }
@@ -158,10 +173,11 @@ export function sampleViewport(originalBackground?: (el: Element) => string | nu
   return {
     canvas,
     brandHue: brandHue(),
-    lightRatio: values.length ? bright.length / values.length : 0,
+    lightRatio: values.length ? values.reduce((sum, l) => sum + brightness(l), 0) / values.length : 0,
     anchor: dominant(bright, canvas),
     points: values.length,
     canvasShare: canvasHits / total,
+    canvasSeen: values.length ? canvasSeen / values.length : 0,
     supportsDarkScheme: /\blight\b/.test(scheme) && /\bdark\b/.test(scheme),
   };
 }
@@ -253,10 +269,11 @@ export function brightBars(): HTMLElement[] {
   const found = new Set<HTMLElement>();
   const w = innerWidth;
   const h = innerHeight;
-  // Rows 20 px apart: thin bars must not slip between them.
-  const rows = Math.ceil(h / 20);
+  // Rows 20 px apart, so thin bars can't slip between them, over the upper
+  // half of the screen where headers, nav strips and promo bars live.
+  const rows = Math.ceil((h * 0.5) / 20);
   for (let row = 0; row < rows; row++) {
-    const y = ((row + 0.5) / rows) * h;
+    const y = (row + 0.5) * 20;
     for (const x of [w * 0.25, w * 0.5, w * 0.75]) {
       let el = document.elementFromPoint(x, y);
       for (let depth = 0; el && depth < 6; depth++, el = el.parentElement) {

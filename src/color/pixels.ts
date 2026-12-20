@@ -13,6 +13,8 @@ export interface Measure {
   kind: Kind;
   /** Share of the ink that is dark (neutral or colored). */
   dark: number;
+  /** Share of the ink that is pale (near white, little color). */
+  light?: number;
 }
 
 /** Images are measured at this size (longest side). */
@@ -79,7 +81,8 @@ export function classify(data: Uint8ClampedArray, width = Math.round(Math.sqrt(d
     }
   }
   const dark = ink > 0 ? (darkNeutral + darkColor) / ink : 0;
-  if (ink < 8 || transparent / total < 0.12) return { kind: 'keep', dark };
+  const light = ink > 0 ? lightNeutral / ink : 0;
+  if (ink < 8 || transparent / total < 0.12) return { kind: 'keep', dark, light };
   // Artwork is made of a few flat colors; photos of many shades.
   const top = [...buckets.values()].sort((x, y) => y - x).slice(0, 4).reduce((s, n) => s + n, 0);
   // Thin strokes (small text) have hardly any fully opaque pixels: that's artwork too.
@@ -88,14 +91,14 @@ export function classify(data: Uint8ClampedArray, width = Math.round(Math.sqrt(d
     // A badge (white lettering on a red or black plate) brings its own contrast: keep it.
     if (lightNeutral / ink >= 0.06) {
       const badge = badgeMetrics(data, width);
-      if (badge.enclosed >= 0.04 && badge.solid >= 0.7) return { kind: 'keep', dark };
+      if (badge.enclosed >= 0.04 && badge.solid >= 0.7) return { kind: 'keep', dark, light };
     }
-    if (darkNeutral / ink >= 0.85) return { kind: 'invert', dark };
-    if (dark >= 0.2) return { kind: 'recolor', dark };
-    if (lightNeutral / ink >= 0.6) return { kind: 'light', dark };
-    return { kind: 'keep', dark };
+    if (darkNeutral / ink >= 0.85) return { kind: 'invert', dark, light };
+    if (dark >= 0.2) return { kind: 'recolor', dark, light };
+    if (lightNeutral / ink >= 0.6) return { kind: 'light', dark, light };
+    return { kind: 'keep', dark, light };
   }
-  return { kind: dark >= 0.4 ? 'tile' : 'keep', dark };
+  return { kind: dark >= 0.4 ? 'tile' : 'keep', dark, light };
 }
 
 

@@ -46,7 +46,27 @@ interface Decision {
   h?: number;
   /** The site's own dark mode toggle that worked (a selector), or '' if the one found didn't work. */
   t?: string;
+  /** Native theme candidates that were tried and didn't make the page dark. */
+  n?: string;
+  /** When the decision was last confirmed by a full analysis (seconds since 1970). */
+  v?: number;
+  /** Pages of the site (hashed paths) the analysis confirmed this decision on. */
+  c?: string[];
 }
+
+/** Pages remembered per site for trusting the decision on a revisit. */
+const CONFIRMED_PAGES = 24;
+
+/** A short hash of the current page's path. Different pages of a site can look different. */
+function pageKey(): string {
+  let h = 5381;
+  const path = location.pathname;
+  for (let i = 0; i < path.length; i++) h = ((h << 5) + h + path.charCodeAt(i)) | 0;
+  return (h >>> 0).toString(36);
+}
+
+/** A remembered darkening is trusted this long before the next full analysis. */
+const TRUST_SECONDS = 12 * 3600;
 
 /** Minimum amount of dark-mode CSS before trying the page's own dark theme. */
 const NATIVE_MIN_WEIGHT = 8;
@@ -73,6 +93,8 @@ let ready = false;
 let saved: Decision | undefined;
 let nativeVerdict: { signature: string; theme: string | null | undefined } | null = null;
 let switchFights = 0;
+/** Native theme candidates that failed in this page's last trial (remembered per site). */
+let nativeTried: string | undefined;
 let unsettled = true;
 let ctx: RewriteContext = createContext(buildPalette(settings, anchor, brand));
 
@@ -190,6 +212,10 @@ function scheduleSync(scope: Scope | null): void {
 
 let evaluateTimer: ReturnType<typeof setTimeout> | undefined;
 function scheduleEvaluate(delay: number): void {
+  // Something changed after loading (a theme switch, the system scheme):
+  // look properly. Sites shuffle their theme attributes while loading; the
+  // trusted check still verifies a native theme on screen then.
+  if (document.readyState === 'complete') trustSaved = false;
   clearTimeout(evaluateTimer);
   evaluateTimer = setTimeout(evaluate, delay);
 }
@@ -343,24 +369,85 @@ function patchLeftovers(): void {
   }
 }
 
+/** Look for leftovers when the page is idle, once per entry into native mode and once after load. */
+let patchQueued = false;
+function schedulePatch(): void {
+  if (patchQueued) return;
+  patchQueued = true;
+  idle(() => {
+    patchQueued = false;
+    patchLeftovers();
+  });
+}
+
 function clearPatches(): void {
   for (const el of document.querySelectorAll(`[${PATCH_ATTR}]`)) el.removeAttribute(PATCH_ATTR);
+}
+
+// --- Page backdrop ----------------------------------------------------------------
+// Older sites put a pale texture image on <body> (paper, noise, light
+// gradients). Darkened colors don't reach into a picture, so the page would
+// stay white around the content. Pale backdrops are dropped in Dusk's theme.
+
+const backdrop = new CSSStyleSheet();
+registry.own(backdrop);
+let backdropQueued = false;
+
+function scheduleBackdrop(): void {
+  if (backdropQueued || !isTop) return;
+  backdropQueued = true;
+  idle(() => {
+    backdropQueued = false;
+    void checkBackdrop();
+  });
+}
+
+async function checkBackdrop(): Promise<void> {
+  const rules: string[] = [];
+  for (const el of [document.documentElement, document.body]) {
+    const url = el && /url\("?([^")]+)"?\)/.exec(getComputedStyle(el).backgroundImage)?.[1];
+    if (!url) continue;
+    const a = await images.analyse(url);
+    if (__DEBUG__) document.documentElement.dataset.duskBackdrop = `${url.slice(-40)} ${a?.kind} ${a?.light}`;
+    if (a && (a.kind === 'light' || (a.light ?? 0) >= 0.8)) rules.push(`${el === document.body ? 'body' : 'html'}{background-image:none!important}`);
+  }
+  if (mode !== 'transform') return;
+  backdrop.replaceSync(rules.join(''));
+  if (rules.length && !document.adoptedStyleSheets.includes(backdrop))
+    document.adoptedStyleSheets = [...document.adoptedStyleSheets, backdrop];
+}
+
+function clearBackdrop(): void {
+  if (backdrop.cssRules.length) backdrop.replaceSync('');
 }
 
 function setState(next: ActiveMode, why: StatusReason, measuredAnchor: number, switchKey: string | null = null): void {
   reason = why;
   if (__DEBUG__) document.documentElement.dataset.duskMode = `${next}/${why}`;
   if (next !== mode || (next === 'native' && switchKey !== rootSwitch.key)) apply(next, switchKey);
-  if (next === 'native') patchLeftovers();
+  if (next === 'native') schedulePatch();
   else clearPatches();
+  if (next === 'transform') scheduleBackdrop();
+  else clearBackdrop();
   // Only remember what the page analysis found, not temporary states like "paused".
   if (!isTop || !cacheKey || why === 'disabled' || why === 'site-off' || why === 'scheduled') return;
   const decision: Decision = { m: next, p: Math.round(measuredAnchor * 1000) / 1000, r: why };
   if (switchKey) decision.s = switchKey;
   if (brand !== null) decision.h = Math.round(brand);
   if (saved?.t !== undefined) decision.t = saved.t;
+  const n = next === 'transform' ? (nativeTried ?? saved?.n) : undefined;
+  if (n) decision.n = n;
+  // Refresh the timestamp only when it's getting old: no storage write on every visit.
+  const nowS = Math.round(Date.now() / 1000);
+  decision.v = saved?.v && nowS - saved.v < TRUST_SECONDS / 2 ? saved.v : nowS;
+  const page = pageKey();
+  const confirmed = saved && saved.m === next && saved.s === decision.s ? (saved.c ?? []) : [];
+  decision.c = confirmed.includes(page) ? confirmed : [page, ...confirmed].slice(0, CONFIRMED_PAGES);
   if (
     !saved ||
+    saved.c?.join() !== decision.c.join() ||
+    saved.n !== decision.n ||
+    saved.v !== decision.v ||
     saved.m !== decision.m ||
     saved.r !== decision.r ||
     saved.s !== decision.s ||
@@ -437,12 +524,14 @@ function withoutDuskStyles<T>(fn: () => T): T {
   const restoreSwitch = rootSwitch.suspend();
   base.disabled = true;
   patches.disabled = true;
+  backdrop.disabled = true;
   for (const scope of scopes()) scope.setDisabled(true);
   try {
     return fn();
   } finally {
     base.disabled = false;
     patches.disabled = false;
+    backdrop.disabled = false;
     for (const scope of scopes()) scope.setDisabled(false);
     restoreSwitch();
     themeObserver.takeRecords();
@@ -454,6 +543,17 @@ function withoutDuskStyles<T>(fn: () => T): T {
  * root class/attribute switches. Returns the switch key that worked (null =
  * media rules alone), or undefined if nothing made the page dark.
  */
+/**
+ * Did the site's own dark theme really take over? Mostly dark, enough of the
+ * page measured, and no bright page background left showing: half-finished
+ * dark themes darken their cards but leave the page white and the links in
+ * their light-mode colors. Dusk's own theme does better there.
+ */
+function looksNativeDark(s: Sample): boolean {
+  if (s.lightRatio > NATIVE_MAX_LIGHT || s.points < NATIVE_MIN_POINTS) return false;
+  return !(s.canvas !== null && s.canvas >= BRIGHT_CANVAS && s.canvasSeen >= 0.04);
+}
+
 function tryNative(sample: Sample): string | null | undefined {
   const weight = docScope.nativeWeight() + (sample.supportsDarkScheme ? NATIVE_MIN_WEIGHT : 0);
   const candidates: (string | null)[] = weight >= NATIVE_MIN_WEIGHT ? [null] : [];
@@ -469,6 +569,14 @@ function tryNative(sample: Sample): string | null | undefined {
   // Switching modes just to test is not free, so remember the answer.
   const signature = `${weight}|${candidates.join(',')}`;
   if (mode !== 'native' && nativeVerdict?.signature === signature) return nativeVerdict.theme;
+  // Tried on an earlier visit with the same candidates and none made the page dark.
+  const tried = candidates.map(String).join(',');
+  if (mode !== 'native' && saved?.n === tried) return undefined;
+  // Already in the site's dark theme: just confirm it still looks dark.
+  if (mode === 'native' && candidates.includes(rootSwitch.key)) {
+    const now = sampleViewport();
+    if (looksNativeDark(now)) return rootSwitch.key;
+  }
 
   const prev = mode;
   const prevSwitch = rootSwitch.key;
@@ -483,12 +591,13 @@ function tryNative(sample: Sample): string | null | undefined {
         document.documentElement.dataset.duskTrials = JSON.stringify(log);
       }
       // Too few judged points (a page made of images) can't prove anything.
-      if (trial.lightRatio <= NATIVE_MAX_LIGHT && trial.points >= NATIVE_MIN_POINTS) {
+      if (looksNativeDark(trial)) {
         theme = candidate;
         break;
       }
     }
     nativeVerdict = { signature, theme };
+    nativeTried = theme === undefined ? tried : undefined;
     if (theme === undefined) apply(prev, prevSwitch);
     return theme;
   });
@@ -519,6 +628,12 @@ function brightBelow(): boolean {
   return share >= 0.65;
 }
 
+/** Run when the page is idle (but within a second): work that doesn't have to block loading. */
+function idle(fn: () => void): void {
+  if ('requestIdleCallback' in window) requestIdleCallback(fn, { timeout: 1000 });
+  else setTimeout(fn, 200);
+}
+
 function evaluate(): void {
   timed('evaluate', evaluateNow);
 }
@@ -531,11 +646,13 @@ function allowedNow(): StatusReason | null {
   if (!settings.enabled) return 'disabled';
   const sch = scheduleState(settings, new Date(), systemDark.matches);
   clearTimeout(scheduleTimer);
-  if (sch.nextChangeMs !== null) scheduleTimer = setTimeout(evaluate, sch.nextChangeMs + 500);
+  if (sch.nextChangeMs !== null) scheduleTimer = setTimeout(() => scheduleEvaluate(0), sch.nextChangeMs + 500);
   return sch.active ? null : 'scheduled';
 }
 
 let evaluated = false;
+/** The first analysis of a revisit may trust the remembered decision (see TRUST_SECONDS). */
+let trustSaved = false;
 
 function evaluateNow(): void {
   if (!ready) return;
@@ -548,6 +665,29 @@ function evaluateNow(): void {
   if (!document.body) return;
 
   if (toggling) return; // a site toggle is being tried; it re-evaluates when done
+  if (__DEBUG__) {
+    const log = JSON.parse(document.documentElement.dataset.duskWhy ?? '[]');
+    log.push(`${Math.round(performance.now())} trust=${trustSaved} ${(new Error().stack ?? '').split('\n').slice(2, 6).map((l) => l.trim().split(' ')[1]).join('<')}`);
+    document.documentElement.dataset.duskWhy = JSON.stringify(log);
+  }
+  if (trustSaved) {
+    // Revisit with a recent decision: skip the full analysis (it needs two
+    // style recalculations of the whole page). Theme changes, SPA rendering
+    // and the daily re-check still go through the full path.
+    if (mode === 'transform') {
+      unsettled = false;
+      scheduleBackdrop();
+      return;
+    }
+    if (mode === 'native') {
+      const now = sampleViewport();
+      if (looksNativeDark(now)) {
+        unsettled = false;
+        return;
+      }
+    }
+    trustSaved = false;
+  }
   const sample = sampleOriginal();
   if (__DEBUG__) {
     const log = JSON.parse(document.documentElement.dataset.duskSamples ?? '[]');
@@ -656,8 +796,8 @@ const observer = new MutationObserver((records) => {
       for (const n of r.addedNodes) {
         if (!(n instanceof Element)) continue;
         if (n instanceof HTMLLinkElement && (transform || firstVisit)) registry.prefetch(n);
-        if (n === document.body && mode === 'native') {
-          rootSwitch.retarget();
+        if (n === document.body) {
+          if (mode === 'native') rootSwitch.retarget();
           watchThemeSwitches();
         }
         if (isStyleNode(n) || n.querySelector('style,link[rel~="stylesheet" i]')) changed.add(scopeOf(n));
@@ -773,6 +913,7 @@ chrome.runtime.onMessage.addListener((msg: Message, _sender, respond) => {
 
 chrome.storage.onChanged.addListener((changes, area) => {
   if (area !== 'local' || !changes.settings || !ready) return;
+  trustSaved = false;
   const prev = settings;
   settings = { ...DEFAULT_SETTINGS, ...(changes.settings.newValue as Partial<Settings>) };
   if (prev.theme !== settings.theme || prev.brightness !== settings.brightness || prev.contrast !== settings.contrast) {
@@ -827,6 +968,10 @@ function releaseHold(): void {
   document.adoptedStyleSheets = document.adoptedStyleSheets.filter((s) => s !== hold);
 }
 
+// Watch <html> from the start: some sites reset their theme attribute while
+// loading, long before DOMContentLoaded.
+watchThemeSwitches();
+
 async function init(): Promise<void> {
   const keys = cacheKey ? ['settings', cacheKey] : ['settings'];
   let data: Record<string, unknown> = {};
@@ -858,6 +1003,8 @@ async function init(): Promise<void> {
     reason = saved.r;
     apply(saved.m, saved.s ?? null);
     if (saved.m === 'transform') prefetchLinks();
+    trustSaved =
+      siteMode === 'auto' && !!saved.v && Date.now() / 1000 - saved.v < TRUST_SECONDS && !!saved.c?.includes(pageKey());
   } else if (!saved && isTop) {
     // First visit: paint the empty page dark instead of white while it
     // loads, and decide at the very first frame instead of waiting for
@@ -876,14 +1023,26 @@ async function init(): Promise<void> {
 
   const onReady = () => {
     watchThemeSwitches();
-    evaluate();
+    // With a decision already in place (remembered, or made at the first
+    // frame), the confirming analysis doesn't need to hold up the page.
+    if (evaluated || saved) idle(evaluate);
+    else evaluate();
   };
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', onReady, { once: true });
   else onReady();
   // Single-page apps often render their real UI late. Re-check only while
   // the last analysis mostly saw bare page background.
+  // The site's own dark theme can also be undone by its scripts without
+  // touching anything Dusk watches (a framework re-rendering with its
+  // stored light theme): a quick look at the screen catches that.
   const recheck = () => {
     if (unsettled) evaluate();
+    else if (mode === 'native')
+      idle(() => {
+        if (mode !== 'native') return;
+        if (!looksNativeDark(sampleViewport())) scheduleEvaluate(0);
+        else schedulePatch(); // bars that only appeared while loading
+      });
   };
   const onLoad = () => {
     recheck();
