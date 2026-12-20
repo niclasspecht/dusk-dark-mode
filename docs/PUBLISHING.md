@@ -35,7 +35,7 @@
 **Permission justifications**
 
 - `storage`: Saves the user's settings (theme, brightness, per-site choices) and remembers which sites needed darkening so the theme can be applied before the page is first painted.
-- Host permission `<all_urls>`: The extension recolors any website the user visits. It must read each page's stylesheets and computed colors to decide whether the page is bright and to generate dark colors. It also downloads cross-origin stylesheets that a page already loaded, because their rules can't be read from the page itself.
+- Host permission `<all_urls>`: The extension recolors any website the user visits. It must read each page's stylesheets and computed colors to decide whether the page is bright and to generate dark colors. It also downloads cross-origin stylesheets and images that a page already loaded, because their rules and pixels can't be read from the page itself (images are analysed locally to keep dark logos visible).
 - Content scripts on all sites: Same reason as above; the recoloring runs inside each page.
 
 **Remote code:** No, all code is included in the package.

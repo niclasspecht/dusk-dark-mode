@@ -1,18 +1,23 @@
 import { formatColor } from '../color/convert.ts';
 import { createContext, rewriteValue, type RewriteContext } from '../color/value.ts';
-import { CSS_CHANGE_EVENT } from '../shared/events.ts';
+import { CSS_CHANGE_EVENT, SHADOW_EVENT } from '../shared/events.ts';
 import type { ActiveMode, Message, PageStatus, StatusReason } from '../shared/messages.ts';
 import {
   buildPalette,
   DEFAULT_SETTINGS,
   hostKey,
   lightRatioThreshold,
+  scheduleState,
   siteModeFor,
+  THEMES,
   type Settings,
 } from '../shared/settings.ts';
-import { sampleViewport } from './detect.ts';
+import { documentBrightShare, sampleViewport, type Sample } from './detect.ts';
+import { ICON_CSS, IconFixer } from './icons.ts';
+import { imageCss, ImageFixer } from './images.ts';
 import { INLINE_ATTRIBUTES, InlineStyler } from './inline.ts';
-import { SheetManager, stats } from './sheets.ts';
+import { RootSwitch } from './root-switch.ts';
+import { Scope, SheetRegistry, stats } from './sheets.ts';
 
 /**
  * Content script entry. Lifecycle:
@@ -22,19 +27,28 @@ import { SheetManager, stats } from './sheets.ts';
  *    (all within one task, so nothing flickers) and decide:
  *    already dark → leave alone; bright with its own dark theme → switch that
  *    on; bright → synthesize a dark theme.
- * 3. Keep up with new styles, inline styles and theme switches by the page.
+ * 3. Keep up with new styles, inline styles, web components and theme
+ *    switches by the page.
  */
 
 interface Decision {
   m: ActiveMode;
   p: number;
   r: StatusReason;
+  /** Root class/attribute switch used for the site's own dark theme. */
+  s?: string;
+  /** Brand hue (Adaptive theme). */
+  h?: number;
 }
 
 /** Minimum amount of dark-mode CSS before trying the page's own dark theme. */
 const NATIVE_MIN_WEIGHT = 8;
+/** Minimum number of selectors behind a class/attribute theme switch. */
+const SWITCH_MIN_SELECTORS = 10;
 /** With its own dark theme on, at most this share of the page may still be bright. */
 const NATIVE_MAX_LIGHT = 0.3;
+/** How often the page may undo our theme switch before we stop using it. */
+const MAX_SWITCH_FIGHTS = 3;
 
 const host = hostKey(location.href) ?? hostKey(location.ancestorOrigins?.[0]);
 const isTop = window === window.top;
@@ -45,18 +59,81 @@ let mode: ActiveMode = 'off';
 let reason: StatusReason = 'pending';
 let lightRatio: number | null = null;
 let anchor = 1;
+let brand: number | null = null;
 let ready = false;
 let saved: Decision | undefined;
-let nativeVerdict: { weight: number; ok: boolean } | null = null;
+let nativeVerdict: { signature: string; theme: string | null | undefined } | null = null;
+let switchFights = 0;
 let unsettled = true;
-let ctx: RewriteContext = createContext(buildPalette(settings, anchor));
+let ctx: RewriteContext = createContext(buildPalette(settings, anchor, brand));
 
 const getCtx = () => ctx;
-const sheets = new SheetManager(getCtx, () => scheduleSync());
+const registry = new SheetRegistry(getCtx, () => scheduleSync(null));
+/** Document-level base styles (color-scheme, page background). */
+const base = new CSSStyleSheet();
+/** Element-level fixes shared by the document and all shadow roots (links, SVG, icons, images). */
+const art = new CSSStyleSheet();
+const images = new ImageFixer(() => ctx.palette);
+const icons = new IconFixer(images);
+const docScope = new Scope(registry, document, [base, art, images.sheet]);
 const inline = new InlineStyler(getCtx);
+const rootSwitch = new RootSwitch();
+
+// --- Scopes (document + open shadow roots) ------------------------------------
+
+const shadowScopes = new WeakMap<ShadowRoot, Scope>();
+const shadowRefs = new Set<WeakRef<Scope>>();
+
+function* scopes(): Generator<Scope> {
+  yield docScope;
+  for (const ref of shadowRefs) {
+    const scope = ref.deref();
+    if (scope) yield scope;
+    else shadowRefs.delete(ref);
+  }
+}
+
+function* roots(): Generator<Document | ShadowRoot> {
+  for (const scope of scopes()) yield scope.root;
+}
+
+function scopeOf(node: Node): Scope {
+  const root = node.getRootNode();
+  return (root instanceof ShadowRoot && shadowScopes.get(root)) || docScope;
+}
+
+function registerShadow(root: ShadowRoot): void {
+  if (shadowScopes.has(root)) return;
+  const scope = new Scope(registry, root, [art, images.sheet]);
+  shadowScopes.set(root, scope);
+  shadowRefs.add(new WeakRef(scope));
+  observer.observe(root, OBSERVE);
+  if (mode !== 'off') {
+    syncScope(scope);
+    if (mode === 'transform') {
+      inline.processTree(root);
+      images.scan(root);
+    }
+  }
+  findShadows(root);
+}
+
+/** Rebuild a scope's mirrors and look for CSS icons its new rules draw. */
+function syncScope(scope: Scope): void {
+  scope.sync();
+  if (mode === 'transform') icons.update(scope.root, scope.iconSelectors());
+}
+
+/** Register open shadow roots in a subtree (hosts can be created before our hook sees them). */
+function findShadows(root: ParentNode): void {
+  if (root instanceof Element && root.shadowRoot) registerShadow(root.shadowRoot);
+  for (const el of root.querySelectorAll('*')) if (el.shadowRoot) registerShadow(el.shadowRoot);
+}
+
+// --- Debug timing -------------------------------------------------------------
 
 declare const __DEBUG__: boolean;
-const perf = { sync: 0, syncs: 0, evaluate: 0, evaluates: 0, inline: 0 };
+const perf = { sync: 0, syncs: 0, evaluate: 0, evaluates: 0, inline: 0, shadows: 0 };
 function timed<T>(key: 'sync' | 'evaluate' | 'inline', fn: () => T): T {
   if (!__DEBUG__) return fn();
   const t = performance.now();
@@ -65,20 +142,30 @@ function timed<T>(key: 'sync' | 'evaluate' | 'inline', fn: () => T): T {
   } finally {
     perf[key] += performance.now() - t;
     if (key !== 'inline') perf[`${key}s` as 'syncs' | 'evaluates']++;
-    document.documentElement.dataset.duskPerf = JSON.stringify({ ...perf, ...stats }, (_k, v) => (typeof v === 'number' ? Math.round(v * 10) / 10 : v));
+    perf.shadows = shadowRefs.size;
+    const round = (_k: string, v: unknown) => (typeof v === 'number' ? Math.round(v * 10) / 10 : v);
+    document.documentElement.dataset.duskPerf = JSON.stringify({ ...perf, ...stats }, round);
   }
 }
 
-// --- Scheduling -------------------------------------------------------------
+// --- Scheduling ---------------------------------------------------------------
 
+/** Scopes waiting for a sync; null in the set means "all of them". */
+const pendingScopes = new Set<Scope | null>();
 let syncQueued = false;
-function scheduleSync(): void {
-  if (syncQueued || mode === 'off') return;
+
+function scheduleSync(scope: Scope | null): void {
+  if (mode === 'off') return;
+  pendingScopes.add(scope);
+  if (syncQueued) return;
   syncQueued = true;
   const run = () => {
     if (!syncQueued) return;
     syncQueued = false;
-    if (mode !== 'off') timed('sync', () => sheets.sync());
+    const all = pendingScopes.has(null);
+    const list = all ? [...scopes()] : ([...pendingScopes] as Scope[]);
+    pendingScopes.clear();
+    if (mode !== 'off') timed('sync', () => list.forEach(syncScope));
   };
   // rAF runs before the next paint; the timeout covers background tabs.
   requestAnimationFrame(run);
@@ -91,7 +178,7 @@ function scheduleEvaluate(delay: number): void {
   evaluateTimer = setTimeout(evaluate, delay);
 }
 
-// --- Applying ---------------------------------------------------------------
+// --- Applying -----------------------------------------------------------------
 
 function baseCss(): string {
   const p = ctx.palette;
@@ -99,154 +186,376 @@ function baseCss(): string {
   if (mode === 'transform') {
     const bg = formatColor({ l: p.base, c: p.tint, h: p.hue, a: 1 });
     css += `:where(html){background-color:${bg};color:${rewriteValue('#000', 'text', ctx)}}`;
+  }
+  return css;
+}
+
+function artCss(): string {
+  let css = '';
+  if (mode === 'transform') {
+    const text = rewriteValue('#000', 'text', ctx);
     css += `:where(a:link){color:${rewriteValue('#0000ee', 'text', ctx)}}`;
     css += `:where(a:visited){color:${rewriteValue('#551a8b', 'text', ctx)}}`;
+    // SVG shapes without a fill are drawn black (e.g. icons from an external sprite via <use>).
+    css += `:where(svg:not([fill])){fill:${text}}`;
+    css += imageCss(ctx.palette) + ICON_CSS;
   }
   if (settings.imageDim > 0) css += `:where(img,video){filter:brightness(${1 - settings.imageDim / 100})}`;
   return css;
 }
 
-function apply(next: ActiveMode): void {
+function refreshBase(): void {
+  base.replaceSync(baseCss());
+  art.replaceSync(artCss());
+}
+
+function setSwitch(key: string | null): void {
+  rootSwitch.apply(key);
+  themeObserver.takeRecords();
+}
+
+function apply(next: ActiveMode, switchKey: string | null = null): void {
   const prev = mode;
   mode = next;
+  registry.mode = next === 'off' ? null : next;
+  setSwitch(next === 'native' ? switchKey : null);
   if (next === 'off') {
-    sheets.detach();
-    if (prev === 'transform') inline.restoreAll();
+    for (const scope of scopes()) scope.detach();
+    if (prev === 'transform') {
+      inline.restoreAll(roots());
+      images.clear(roots());
+      icons.clear(roots());
+    }
   } else {
-    sheets.mode = next;
-    sheets.base.replaceSync(baseCss());
-    sheets.sync();
-    if (next === 'transform' && prev !== 'transform') inline.processTree(document);
-    if (next !== 'transform' && prev === 'transform') inline.restoreAll();
+    refreshBase();
+    if (prev === 'off') findShadows(document);
+    const entering = next === 'transform' && prev !== 'transform';
+    if (entering) {
+      images.active = settings.fixImages;
+      icons.active = true;
+    }
+    for (const scope of scopes()) syncScope(scope);
+    if (entering) {
+      for (const root of roots()) {
+        inline.processTree(root);
+        images.scan(root);
+      }
+    }
+    if (next !== 'transform' && prev === 'transform') {
+      inline.restoreAll(roots());
+      images.clear(roots());
+      icons.clear(roots());
+    }
   }
   observer.takeRecords();
 }
 
 function refreshPalette(): void {
-  ctx = createContext(buildPalette(settings, anchor));
-  sheets.invalidate();
+  ctx = createContext(buildPalette(settings, anchor, brand));
+  registry.invalidate();
   if (mode === 'off') return;
-  sheets.base.replaceSync(baseCss());
-  sheets.sync();
-  if (mode === 'transform') inline.refresh();
+  refreshBase();
+  for (const scope of scopes()) syncScope(scope);
+  if (mode === 'transform') {
+    inline.refresh(roots());
+    images.reset(roots());
+  }
   observer.takeRecords();
 }
 
-function setState(next: ActiveMode, why: StatusReason, measuredAnchor: number): void {
+function setState(next: ActiveMode, why: StatusReason, measuredAnchor: number, switchKey: string | null = null): void {
   reason = why;
-  if (next !== mode) apply(next);
-  if (!isTop || !cacheKey) return;
+  if (__DEBUG__) document.documentElement.dataset.duskMode = `${next}/${why}`;
+  if (next !== mode || (next === 'native' && switchKey !== rootSwitch.key)) apply(next, switchKey);
+  // Only remember what the page analysis found, not temporary states like "paused".
+  if (!isTop || !cacheKey || why === 'disabled' || why === 'site-off' || why === 'scheduled') return;
   const decision: Decision = { m: next, p: Math.round(measuredAnchor * 1000) / 1000, r: why };
-  if (!saved || saved.m !== decision.m || saved.r !== decision.r || Math.abs(saved.p - decision.p) > 0.01) {
+  if (switchKey) decision.s = switchKey;
+  if (brand !== null) decision.h = Math.round(brand);
+  if (
+    !saved ||
+    saved.m !== decision.m ||
+    saved.r !== decision.r ||
+    saved.s !== decision.s ||
+    saved.h !== decision.h ||
+    Math.abs(saved.p - decision.p) > 0.01
+  ) {
     saved = decision;
     chrome.storage.local.set({ [cacheKey]: decision }).catch(() => {});
   }
 }
 
-// --- Analysis ---------------------------------------------------------------
+const hueDistance = (a: number, b: number) => Math.abs(((a - b + 540) % 360) - 180);
 
-function sampleOriginal() {
-  sheets.setDisabled(true);
+// --- Analysis -----------------------------------------------------------------
+
+const noTransitions = new CSSStyleSheet();
+noTransitions.replaceSync('*,*::before,*::after{transition:none!important}');
+registry.own(noTransitions);
+
+/**
+ * Run style experiments without CSS transitions. Otherwise a page that
+ * animates background-color reports the old color right after a switch,
+ * and switching back would play a visible fade.
+ */
+function withoutTransitions<T>(fn: () => T): T {
+  document.adoptedStyleSheets = [...document.adoptedStyleSheets, noTransitions];
   try {
-    return sampleViewport((el) => inline.originalBackground(el));
+    return fn();
   } finally {
-    sheets.setDisabled(false);
+    // Settle the final styles while transitions are still off, so nothing animates afterwards.
+    void document.documentElement.offsetHeight;
+    document.adoptedStyleSheets = document.adoptedStyleSheets.filter((s) => s !== noTransitions);
   }
 }
 
-/** Switch on the page's own dark theme and check that it really makes the page dark. */
-function tryNative(supportsDarkScheme: boolean): boolean {
-  const weight = sheets.nativeWeight() + (supportsDarkScheme ? NATIVE_MIN_WEIGHT : 0);
-  if (weight < NATIVE_MIN_WEIGHT) return false;
+/** Look at the page as it is without Dusk, all within this task (no flicker). */
+function sampleOriginal(): Sample {
+  return withoutDusk(() => sampleViewport(originalBackground));
+}
+
+const originalBackground = (el: Element) => inline.originalBackground(el);
+
+/** Run `fn` with all of Dusk's styles off and without transitions, within this task. */
+function withoutDusk<T>(fn: () => T): T {
+  return withoutTransitions(() => withoutDuskStyles(fn));
+}
+
+function withoutDuskStyles<T>(fn: () => T): T {
+  const restoreSwitch = rootSwitch.suspend();
+  base.disabled = true;
+  for (const scope of scopes()) scope.setDisabled(true);
+  try {
+    return fn();
+  } finally {
+    base.disabled = false;
+    for (const scope of scopes()) scope.setDisabled(false);
+    restoreSwitch();
+    themeObserver.takeRecords();
+  }
+}
+
+/**
+ * Try the page's own dark theme: first its prefers-color-scheme rules, then
+ * root class/attribute switches. Returns the switch key that worked (null =
+ * media rules alone), or undefined if nothing made the page dark.
+ */
+function tryNative(sample: Sample): string | null | undefined {
+  const weight = docScope.nativeWeight() + (sample.supportsDarkScheme ? NATIVE_MIN_WEIGHT : 0);
+  const candidates: (string | null)[] = weight >= NATIVE_MIN_WEIGHT ? [null] : [];
+  if (switchFights <= MAX_SWITCH_FIGHTS) {
+    const switches = Object.entries(docScope.classThemes())
+      .filter(([, n]) => n >= SWITCH_MIN_SELECTORS)
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 2)
+      .map(([k]) => k);
+    candidates.push(...switches);
+  }
+  if (!candidates.length) return undefined;
   // Switching modes just to test is not free, so remember the answer.
-  if (mode !== 'native' && nativeVerdict?.weight === weight) return nativeVerdict.ok;
+  const signature = `${weight}|${candidates.join(',')}`;
+  if (mode !== 'native' && nativeVerdict?.signature === signature) return nativeVerdict.theme;
+
   const prev = mode;
-  if (prev !== 'native') apply('native');
-  const ok = sampleViewport().lightRatio <= NATIVE_MAX_LIGHT;
-  nativeVerdict = { weight, ok };
-  if (!ok && prev !== 'native') apply(prev);
-  return ok;
+  const prevSwitch = rootSwitch.key;
+  return withoutTransitions(() => {
+    let theme: string | null | undefined;
+    for (const candidate of candidates) {
+      apply('native', candidate);
+      const trial = sampleViewport();
+      if (__DEBUG__) {
+        const log = JSON.parse(document.documentElement.dataset.duskTrials ?? '[]');
+        log.push({ candidate, light: trial.lightRatio, themes: docScope.classThemes(), weight });
+        document.documentElement.dataset.duskTrials = JSON.stringify(log);
+      }
+      if (trial.lightRatio <= NATIVE_MAX_LIGHT) {
+        theme = candidate;
+        break;
+      }
+    }
+    nativeVerdict = { signature, theme };
+    if (theme === undefined) apply(prev, prevSwitch);
+    return theme;
+  });
+}
+
+/** Canvas lightness from which the page background itself counts as bright. */
+const BRIGHT_CANVAS = 0.82;
+
+/**
+ * Does the page need darkening? Mostly a question of how much of the
+ * viewport is bright. When the page background itself is white, dark
+ * headers, hero banners and promo tiles on top of it don't make it a dark
+ * site, so less bright area is needed. (Dark apps that leave the body white
+ * cover it completely with a dark container and still measure near zero.)
+ */
+function isBright(sample: Sample): boolean {
+  const threshold = lightRatioThreshold(settings.sensitivity);
+  const canvasBright = sample.canvas !== null && sample.canvas >= BRIGHT_CANVAS;
+  if (sample.lightRatio >= (canvasBright ? threshold * 0.55 : threshold)) return true;
+  return canvasBright && brightBelow();
+}
+
+/** A dark first screen on a white page (shop hero banners): judge the whole page instead. */
+function brightBelow(): boolean {
+  if (document.documentElement.scrollHeight < innerHeight * 1.5) return false;
+  const share = withoutDusk(() => documentBrightShare(originalBackground));
+  if (__DEBUG__) document.documentElement.dataset.duskBelow = String(Math.round(share * 100) / 100);
+  return share >= 0.65;
 }
 
 function evaluate(): void {
   timed('evaluate', evaluateNow);
 }
 
+let scheduleTimer: ReturnType<typeof setTimeout> | undefined;
+const systemDark = matchMedia('(prefers-color-scheme: dark)');
+
+/** Is Dusk allowed to run right now (global switch + schedule)? Re-arms the schedule timer. */
+function allowedNow(): StatusReason | null {
+  if (!settings.enabled) return 'disabled';
+  const sch = scheduleState(settings, new Date(), systemDark.matches);
+  clearTimeout(scheduleTimer);
+  if (sch.nextChangeMs !== null) scheduleTimer = setTimeout(evaluate, sch.nextChangeMs + 500);
+  return sch.active ? null : 'scheduled';
+}
+
 function evaluateNow(): void {
   if (!ready) return;
   const siteMode = siteModeFor(settings, host);
-  if (!settings.enabled) return setState('off', 'disabled', anchor);
+  const blocked = allowedNow();
+  if (blocked) return setState('off', blocked, anchor);
   if (siteMode === 'off') return setState('off', 'site-off', anchor);
   if (!document.body) return;
 
   const sample = sampleOriginal();
+  if (__DEBUG__) {
+    const log = JSON.parse(document.documentElement.dataset.duskSamples ?? '[]');
+    log.push({ t: Math.round(performance.now()), ...sample, mode, ready: document.readyState });
+    document.documentElement.dataset.duskSamples = JSON.stringify(log);
+  }
   lightRatio = sample.lightRatio;
   // Mostly bare page background: the app may still be rendering, look again later.
   unsettled = sample.canvasShare > 0.7;
-  if (siteMode === 'auto' && sample.lightRatio < lightRatioThreshold(settings.sensitivity)) {
+  if (siteMode === 'auto' && !isBright(sample)) {
     return setState('off', 'dark', sample.anchor);
   }
-  if (Math.abs(sample.anchor - anchor) > 0.01) {
+  const brandMoved = (sample.brandHue === null) !== (brand === null) || hueDistance(sample.brandHue ?? 0, brand ?? 0) > 8;
+  if (brandMoved) brand = sample.brandHue;
+  if (Math.abs(sample.anchor - anchor) > 0.01 || (brandMoved && THEMES[settings.theme]?.adaptive)) {
     anchor = sample.anchor;
     refreshPalette();
   }
-  sheets.sync();
-  const native = tryNative(sample.supportsDarkScheme);
-  const next: ActiveMode = native ? 'native' : 'transform';
-  setState(next, siteMode === 'on' ? 'site-on' : native ? 'native' : 'bright', sample.anchor);
+  docScope.sync();
+  const theme = tryNative(sample);
+  if (theme !== undefined) setState('native', siteMode === 'on' ? 'site-on' : 'native', sample.anchor, theme);
+  else setState('transform', siteMode === 'on' ? 'site-on' : 'bright', sample.anchor);
 }
 
-// --- Observing the page -------------------------------------------------------
+// --- Observing the page ---------------------------------------------------------
+
+const OBSERVE: MutationObserverInit = {
+  subtree: true,
+  childList: true,
+  attributes: true,
+  attributeFilter: [...INLINE_ATTRIBUTES, 'media', 'disabled', 'rel'],
+};
 
 const isStyleNode = (n: Node): n is HTMLStyleElement | HTMLLinkElement =>
   n instanceof HTMLStyleElement || (n instanceof HTMLLinkElement && /\bstylesheet\b/i.test(n.rel));
 
 const observer = new MutationObserver((records) => {
-  let sheetsChanged = false;
+  const changed = new Set<Scope>();
+  const active = mode !== 'off';
   const transform = mode === 'transform';
   for (const r of records) {
     if (r.type === 'childList') {
-      if (r.target instanceof HTMLStyleElement) sheetsChanged = true;
+      if (r.target instanceof HTMLStyleElement) changed.add(scopeOf(r.target));
       for (const n of r.addedNodes) {
         if (!(n instanceof Element)) continue;
-        if (isStyleNode(n) || n.querySelector('style,link[rel~="stylesheet" i]')) sheetsChanged = true;
-        if (transform) timed('inline', () => inline.processTree(n));
+        if (isStyleNode(n) || n.querySelector('style,link[rel~="stylesheet" i]')) changed.add(scopeOf(n));
+        if (active) findShadows(n);
+        if (transform) {
+          timed('inline', () => inline.processTree(n));
+          images.scan(n);
+          icons.scan(n);
+        }
       }
-      for (const n of r.removedNodes) if (isStyleNode(n)) sheetsChanged = true;
+      for (const n of r.removedNodes) if (isStyleNode(n)) changed.add(scopeOf(r.target));
     } else if (r.attributeName === 'media' || r.attributeName === 'disabled' || r.attributeName === 'rel') {
-      if (isStyleNode(r.target)) sheetsChanged = true;
+      if (isStyleNode(r.target)) changed.add(scopeOf(r.target));
     } else if (transform) {
       inline.process(r.target as Element);
     }
   }
   // Drop the records our own inline rewrites just produced.
   if (transform) observer.takeRecords();
-  if (sheetsChanged) scheduleSync();
+  for (const scope of changed) scheduleSync(scope);
 });
 
-observer.observe(document, {
-  subtree: true,
-  childList: true,
-  attributes: true,
-  attributeFilter: [...INLINE_ATTRIBUTES, 'media', 'disabled', 'rel'],
-});
+observer.observe(document, OBSERVE);
 
 /** The page switching its own theme (class="dark", data-theme=…) triggers a fresh look. */
+const THEME_WORD = /dark|light|night|theme|mode|scheme|color/i;
+
+/**
+ * Whether an attribute change on <html>/<body> could be a theme switch.
+ * Pages toggle classes there all the time (scroll locks, menus open,
+ * hydration flags); re-analysing for each would waste a style recalc.
+ */
+function maybeThemeChange(r: MutationRecord): boolean {
+  const name = r.attributeName;
+  if (!name || name === 'style' || name.startsWith('data-dusk-')) return false;
+  if (name !== 'class') return THEME_WORD.test(name) || THEME_WORD.test((r.target as Element).getAttribute(name) ?? '');
+  const before = new Set((r.oldValue ?? '').split(/\s+/));
+  const after = new Set((r.target as Element).className.toString().split(/\s+/));
+  for (const c of after) if (!before.has(c) && THEME_WORD.test(c)) return true;
+  for (const c of before) if (!after.has(c) && THEME_WORD.test(c)) return true;
+  return false;
+}
+
 const themeObserver = new MutationObserver((records) => {
-  if (records.some((r) => r.attributeName !== 'style' && r.attributeName !== 'data-dusk-perf')) scheduleEvaluate(300);
+  if (!records.some(maybeThemeChange)) return;
+  if (mode === 'native' && rootSwitch.key && !rootSwitch.intact()) {
+    // The page undid our switch (e.g. a framework re-rendering <html>). Put it
+    // back before it paints, but stop after a few rounds instead of fighting.
+    if (++switchFights <= MAX_SWITCH_FIGHTS) {
+      setSwitch(rootSwitch.key);
+      return;
+    }
+    nativeVerdict = null;
+  }
+  scheduleEvaluate(300);
 });
 const watchThemeSwitches = () => {
   for (const el of [document.documentElement, document.body]) {
-    if (el) themeObserver.observe(el, { attributes: true });
+    if (el) themeObserver.observe(el, { attributes: true, attributeOldValue: true });
   }
 };
 
 document.addEventListener(
   CSS_CHANGE_EVENT,
   (e) => {
-    const t = e.target;
-    sheets.markDirty(t instanceof HTMLStyleElement || t instanceof HTMLLinkElement ? t.sheet : null);
-    scheduleSync();
+    const t = e.composedPath()[0];
+    if (t instanceof HTMLStyleElement || t instanceof HTMLLinkElement) {
+      registry.markDirty(t.sheet);
+      scheduleSync(scopeOf(t));
+    } else if (t instanceof ShadowRoot) {
+      scheduleSync(shadowScopes.get(t) ?? null);
+    } else {
+      // A constructed sheet changed; we can't tell which one or where it is adopted.
+      registry.markDirty(null);
+      scheduleSync(null);
+    }
+  },
+  true,
+);
+
+document.addEventListener(
+  SHADOW_EVENT,
+  (e) => {
+    const hostEl = e.composedPath()[0];
+    if (hostEl instanceof Element && hostEl.shadowRoot) registerShadow(hostEl.shadowRoot);
   },
   true,
 );
@@ -254,15 +563,17 @@ document.addEventListener(
 document.addEventListener(
   'load',
   (e) => {
-    if (e.target instanceof HTMLLinkElement) scheduleSync();
+    if (e.target instanceof HTMLLinkElement) scheduleSync(scopeOf(e.target));
+    else if (e.target instanceof HTMLImageElement && mode === 'transform') images.enqueue(e.target);
   },
   true,
 );
 
-matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => scheduleEvaluate(100));
+systemDark.addEventListener('change', () => scheduleEvaluate(100));
 
 setInterval(() => {
-  if (mode !== 'off' && !document.hidden && sheets.needsSync()) scheduleSync();
+  if (mode === 'off' || document.hidden) return;
+  for (const scope of scopes()) if (scope.needsSync()) scheduleSync(scope);
 }, 2000);
 
 chrome.runtime.onMessage.addListener((msg: Message, _sender, respond) => {
@@ -279,18 +590,27 @@ chrome.storage.onChanged.addListener((changes, area) => {
   if (prev.theme !== settings.theme || prev.brightness !== settings.brightness || prev.contrast !== settings.contrast) {
     refreshPalette();
   } else if (prev.imageDim !== settings.imageDim && mode !== 'off') {
-    sheets.base.replaceSync(baseCss());
+    refreshBase();
+  }
+  if (prev.fixImages !== settings.fixImages && mode === 'transform') {
+    if (settings.fixImages) {
+      images.active = true;
+      for (const root of roots()) images.scan(root);
+    } else images.clear(roots());
   }
   if (
     prev.enabled !== settings.enabled ||
     prev.sensitivity !== settings.sensitivity ||
+    prev.schedule !== settings.schedule ||
+    prev.scheduleFrom !== settings.scheduleFrom ||
+    prev.scheduleTo !== settings.scheduleTo ||
     siteModeFor(prev, host) !== siteModeFor(settings, host)
   ) {
     evaluate();
   }
 });
 
-// --- Start --------------------------------------------------------------------
+// --- Start ----------------------------------------------------------------------
 
 async function init(): Promise<void> {
   const keys = cacheKey ? ['settings', cacheKey] : ['settings'];
@@ -298,19 +618,21 @@ async function init(): Promise<void> {
   settings = { ...DEFAULT_SETTINGS, ...(data.settings as Partial<Settings> | undefined) };
   saved = cacheKey ? (data[cacheKey] as Decision | undefined) : undefined;
   if (saved?.p) anchor = saved.p;
-  ctx = createContext(buildPalette(settings, anchor));
+  if (saved?.h !== undefined) brand = saved.h;
+  ctx = createContext(buildPalette(settings, anchor, brand));
   ready = true;
 
   const siteMode = siteModeFor(settings, host);
-  if (!settings.enabled) reason = 'disabled';
+  const blocked = allowedNow();
+  if (blocked) reason = blocked;
   else if (siteMode === 'off') reason = 'site-off';
   else if (siteMode === 'on') {
     reason = 'site-on';
-    apply(saved?.m === 'native' ? 'native' : 'transform');
+    apply(saved?.m === 'native' ? 'native' : 'transform', saved?.s ?? null);
   } else if (saved && saved.m !== 'off') {
     // Seen this site before and it needed darkening: apply before first paint.
     reason = saved.r;
-    apply(saved.m);
+    apply(saved.m, saved.s ?? null);
   }
 
   const onReady = () => {

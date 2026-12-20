@@ -23,11 +23,12 @@ const live = args.filter((a) => a.startsWith('http'));
 const server = createServer((req, res) => {
   const file = join(root, 'test/pages', decodeURIComponent(new URL(req.url, 'http://x').pathname));
   if (!existsSync(file)) return res.writeHead(404).end();
-  res.writeHead(200, { 'content-type': extname(file) === '.css' ? 'text/css' : 'text/html' }).end(readFileSync(file));
+  const types = { '.css': 'text/css', '.svg': 'image/svg+xml', '.png': 'image/png' };
+  res.writeHead(200, { 'content-type': types[extname(file)] ?? 'text/html' }).end(readFileSync(file));
 }).listen(0);
 const base = `http://localhost:${server.address().port}`;
 const pages = [
-  ...['bright', 'dark', 'native', 'dynamic'].map((n) => ({ name: n, url: `${base}/${n}.html` })),
+  ...['bright', 'dark', 'native', 'dynamic', 'components', 'class-theme'].map((n) => ({ name: n, url: `${base}/${n}.html` })),
   ...live.map((url) => ({ name: new URL(url).hostname.replace(/^www\./, ''), url })),
 ];
 

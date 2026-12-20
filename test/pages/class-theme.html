@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="en" class="light"><head><meta charset="utf-8"><title>Class-based dark theme</title>
+<style>
+  body { margin:0; font:15px/1.5 system-ui, sans-serif; background:#fff; color:#111827; }
+  .dark body { background:#0f172a; color:#e2e8f0; }
+  header { padding:16px 32px; border-bottom:1px solid #e5e7eb; } .dark header { border-color:#1e293b; }
+  main { padding:24px 32px; }
+  .card { background:#f8fafc; border:1px solid #e2e8f0; border-radius:10px; padding:16px; margin-bottom:12px; }
+  .dark .card { background:#1e293b; border-color:#334155; }
+  .muted { color:#64748b; } .dark .muted { color:#94a3b8; }
+  a { color:#4f46e5; } .dark a { color:#a5b4fc; }
+  .btn { background:#4f46e5; color:#fff; padding:8px 14px; border-radius:8px; display:inline-block; }
+  .dark .btn { background:#6366f1; }
+  .badge { background:#dcfce7; color:#166534; padding:2px 8px; border-radius:99px; }
+  .dark .badge { background:#14532d; color:#bbf7d0; }
+  .note { background:#fef9c3; padding:12px; border-radius:8px; } .dark .note { background:#422006; color:#fde68a; }
+  .dark h1 { color:#f8fafc; } .dark h2 { color:#f1f5f9; } .dark code { background:#1e293b; } code { background:#f1f5f9; padding:2px 4px; }
+  .dark hr { border-color:#334155; } .dark footer { color:#64748b; }
+  .dark\:underline:is(.dark *) { text-decoration: underline; }
+</style></head>
+<body><header><b>Tailwind-style site</b></header><main><h1>Class-based dark theme</h1>
+<p class="muted">This site has a dark theme behind <code>html.dark</code>, but no prefers-color-scheme rules.</p>
+<div class="card">Card with <a href="#">a link</a> <span class="badge">badge</span></div>
+<div class="card">Second card</div><p class="note">Note box</p><span class="btn">Button</span></main><footer>Footer</footer></body></html>

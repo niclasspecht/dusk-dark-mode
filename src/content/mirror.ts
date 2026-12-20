@@ -42,6 +42,16 @@ export const PROP_ROLES: ReadonlyMap<string, Role> = new Map<string, Role>([
   ['scrollbar-color', 'border'],
 ]);
 
+/** Properties that may hold an inline SVG image; mirrored only when that image changed. */
+const URL_PROPS: ReadonlyMap<string, Role> = new Map<string, Role>([
+  ['content', 'text'],
+  ['list-style-image', 'text'],
+  ['border-image-source', 'border'],
+]);
+
+/** Blend modes that make content darker the darker its backdrop is. */
+const DARKENING_BLEND = /^(multiply|darken|color-burn|luminosity)$/;
+
 /**
  * When a shorthand contains var(), the browser cannot split it into
  * longhands until computed time, so the longhand reads as ''. In that case
@@ -64,16 +74,63 @@ for (const side of ['top', 'right', 'bottom', 'left', 'block-start', 'block-end'
   ];
 }
 
+const LENGTH = /(-?\d*\.?\d+)(px|rem|em)?/g;
+
+/**
+ * Whether a box-shadow lifts the box off the page (a blurred outer shadow),
+ * as opposed to focus rings, hairlines and inset shadows.
+ */
+export function isElevation(shadow: string): boolean {
+  if (!shadow || shadow === 'none') return false;
+  let depth = 0;
+  let start = 0;
+  const parts: string[] = [];
+  for (let i = 0; i <= shadow.length; i++) {
+    const ch = shadow[i];
+    if (ch === '(') depth++;
+    else if (ch === ')') depth--;
+    else if ((ch === ',' && depth === 0) || i === shadow.length) {
+      parts.push(shadow.slice(start, i));
+      start = i + 1;
+    }
+  }
+  return parts.some((part) => {
+    if (/\binset\b/.test(part) || part.includes('var(')) return false;
+    // Drop color functions so their numbers aren't read as lengths.
+    const lengths = part.replace(/[a-z-]+\([^)]*\)/gi, '').match(LENGTH) ?? [];
+    return lengths.length >= 3 && parseFloat(lengths[2]) >= 2;
+  });
+}
+
 export interface DeclResult {
   text: string;
   lightDark: number;
+  /** 1 = the rule draws an icon through a mask, 2 = through a background image URL. */
+  icon: 0 | 1 | 2;
 }
 
 /** Mirror the color declarations of one style declaration block. */
-export function mirrorDeclarations(style: CSSStyleDeclaration, ctx: RewriteContext): DeclResult {
+export function mirrorDeclarations(style: CSSStyleDeclaration, ctx: RewriteContext, backdrop = false): DeclResult {
   let text = '';
   let lightDark = 0;
   let pendingShorthands: Set<string> | null = null;
+  // Mask icons are painted with their background color: treat it like text.
+  const mask = style.getPropertyValue('mask-image') || style.getPropertyValue('-webkit-mask-image');
+  // Only a real image counts; resets like `mask-image: unset` don't draw anything.
+  const masked = /url\(|gradient\(|var\(/.test(mask);
+  let icon: DeclResult['icon'] = masked ? 1 : 0;
+  // Cards, menus and sticky bars with a drop shadow become raised surfaces.
+  // Full-screen fixed layers are usually modal backdrops: a translucent
+  // black there must stay dark (the shadow mapping), not turn into a light haze.
+  const fixed = style.getPropertyValue('position') === 'fixed';
+  const opacity = style.getPropertyValue('opacity');
+  const bgRole: Role = isElevation(style.getPropertyValue('box-shadow'))
+    ? 'raised'
+    : backdrop || (fixed && opacity !== '' && parseFloat(opacity) < 1)
+      ? 'scrim'
+      : fixed
+        ? 'shadow'
+        : 'bg';
   for (let i = 0; i < style.length; i++) {
     const prop = style[i];
     if (prop.charCodeAt(0) === 45 && prop.charCodeAt(1) === 45) {
@@ -85,9 +142,24 @@ export function mirrorDeclarations(style: CSSStyleDeclaration, ctx: RewriteConte
       if (value.includes('light-dark(')) lightDark++;
       continue;
     }
-    const role = PROP_ROLES.get(prop);
-    if (!role) continue;
+    let role = PROP_ROLES.get(prop);
+    if (!role) {
+      const urlRole = URL_PROPS.get(prop);
+      if (urlRole) {
+        const value = style.getPropertyValue(prop);
+        if (value.includes('data:image/svg')) {
+          const out = rewriteValue(value, urlRole, ctx);
+          if (out !== value) text += `${prop}:${out}${style.getPropertyPriority(prop) ? '!important' : ''};`;
+        }
+      } else if (prop === 'mix-blend-mode' && DARKENING_BLEND.test(style.getPropertyValue(prop))) {
+        // Designed to drop a white image background on a light page; on a dark one it buries the image.
+        text += `mix-blend-mode:normal${style.getPropertyPriority(prop) ? '!important' : ''};`;
+      }
+      continue;
+    }
+    if (prop === 'background-color' || prop === 'background-image') role = masked ? 'text' : bgRole;
     const value = style.getPropertyValue(prop);
+    if (prop === 'background-image' && !icon && value.includes('url(') && !value.includes('data:image/svg')) icon = 2;
     if (!value) {
       if (SHORTHANDS_FOR[prop]) (pendingShorthands ??= new Set()).add(prop);
       continue;
@@ -105,11 +177,12 @@ export function mirrorDeclarations(style: CSSStyleDeclaration, ctx: RewriteConte
         if (!value || !value.includes('var(')) continue;
         done.add(shorthand);
         const imp = style.getPropertyPriority(shorthand) ? '!important' : '';
-        text += `${shorthand}:${rewriteValue(value, role, ctx)}${imp};`;
+        const r = masked ? 'text' : role === 'bg' ? bgRole : role;
+        text += `${shorthand}:${rewriteValue(value, r, ctx)}${imp};`;
       }
     }
   }
-  return { text, lightDark };
+  return { text, lightDark, icon };
 }
 
 export interface SheetMirror {
@@ -121,6 +194,28 @@ export interface SheetMirror {
   nativeWeight: number;
   /** False when only the page's own dark theme was collected (cheap scan), not the transform. */
   full: boolean;
+  /**
+   * Dark themes switched by a class or attribute on the root element
+   * (Tailwind `.dark`, Docusaurus `[data-theme=dark]`, Bootstrap
+   * `[data-bs-theme=dark]` …): number of selectors per switch, keyed like
+   * `class:dark` or `attr:data-theme=dark`.
+   */
+  classThemes: Record<string, number>;
+  /** Selectors of rules that draw icons via mask-image / background-image URLs. */
+  maskIcons: string[];
+  imageIcons: string[];
+}
+
+const CLASS_THEME = /\.(dark|dark-mode|dark-theme|theme-dark|night-mode)(?![\w\\-])/;
+const ATTR_THEME = /\[((?:data-)?[\w-]*(?:theme|mode|scheme)[\w-]*)\s*=\s*["']?(dark|slate|night)["']?\s*\]/;
+
+/** Which root class/attribute switch a selector depends on, if any. */
+export function classThemeKey(selector: string): string | null {
+  if (!selector.includes('dark') && !selector.includes('slate') && !selector.includes('night')) return null;
+  const attr = ATTR_THEME.exec(selector);
+  if (attr) return `attr:${attr[1]}=${attr[2]}`;
+  const cls = CLASS_THEME.exec(selector);
+  return cls ? `class:${cls[1]}` : null;
 }
 
 const DARK_QUERY = /\(\s*prefers-color-scheme\s*:\s*dark\s*\)/gi;
@@ -147,6 +242,9 @@ interface WalkState {
   native: string[];
   nativeWeight: number;
   nativeOnly: boolean;
+  classThemes: Record<string, number>;
+  maskIcons: string[];
+  imageIcons: string[];
 }
 
 function wrap(wrappers: string[], inner: string): string {
@@ -158,6 +256,8 @@ function walk(rules: CSSRuleList, state: WalkState, wrappers: string[]): string 
   for (let i = 0; i < rules.length; i++) {
     const rule = rules[i];
     if (rule instanceof CSSStyleRule) {
+      const themeKey = classThemeKey(rule.selectorText);
+      if (themeKey) state.classThemes[themeKey] = (state.classThemes[themeKey] ?? 0) + 1;
       if (state.nativeOnly) {
         if (rule.cssRules?.length) walk(rule.cssRules, state, [...wrappers, rule.selectorText]);
         continue;
@@ -165,10 +265,14 @@ function walk(rules: CSSRuleList, state: WalkState, wrappers: string[]): string 
       const nested = rule.cssRules?.length ? rule.cssRules : null;
       let decl = nested ? null : state.cache.get(rule);
       if (!decl) {
-        decl = mirrorDeclarations(rule.style, state.ctx);
+        decl = mirrorDeclarations(rule.style, state.ctx, rule.selectorText.includes('::backdrop'));
         if (!nested) state.cache.set(rule, decl);
       }
       state.nativeWeight += decl.lightDark;
+      // Nested rules have relative selectors that can't be queried on their own.
+      if (decl.icon && wrappers.every((w) => w.startsWith('@'))) {
+        (decl.icon === 1 ? state.maskIcons : state.imageIcons).push(rule.selectorText);
+      }
       const children = nested ? walk(nested, state, [...wrappers, rule.selectorText]) : '';
       if (decl.text || children) out += `${rule.selectorText}{${decl.text}${children}}`;
     } else if (rule instanceof CSSMediaRule && DARK_TEST.test(rule.media.mediaText)) {
@@ -209,10 +313,13 @@ export function mirrorSheet(
   wrappers: string[],
   nativeOnly = false,
 ): SheetMirror {
-  const state: WalkState = { ctx, cache, native: [], nativeWeight: 0, nativeOnly };
+  const state: WalkState = { ctx, cache, native: [], nativeWeight: 0, nativeOnly, classThemes: {}, maskIcons: [], imageIcons: [] };
   const transform = walk(rules, state, []);
   return {
     full: !nativeOnly,
+    classThemes: state.classThemes,
+    maskIcons: state.maskIcons,
+    imageIcons: state.imageIcons,
     transform: transform && wrappers.length ? wrap(wrappers, transform) : transform,
     native: state.native.length ? wrap(wrappers, state.native.join('')) : '',
     nativeWeight: state.nativeWeight,

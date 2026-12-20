@@ -1,0 +1,99 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="color-scheme" content="dark" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Dusk settings</title>
+    <link rel="stylesheet" href="../popup/popup.css" />
+    <link rel="stylesheet" href="options.css" />
+  </head>
+  <body>
+    <div class="page">
+      <header>
+        <img class="logo" src="../icons/icon-48.png" alt="" width="32" height="32" />
+        <h1>Dusk settings</h1>
+        <label class="switch" title="Turn Dusk on or off everywhere">
+          <input type="checkbox" id="enabled" />
+          <span></span>
+        </label>
+      </header>
+
+      <section class="card">
+        <h2>Appearance</h2>
+        <div class="themes" id="themes"></div>
+        <div class="sliders grid">
+          <label><span>Brightness</span><output id="brightness-out"></output>
+            <input type="range" id="brightness" min="0" max="100" step="1" /></label>
+          <label><span>Contrast</span><output id="contrast-out"></output>
+            <input type="range" id="contrast" min="0" max="100" step="1" /></label>
+          <label><span>Dim images</span><output id="imageDim-out"></output>
+            <input type="range" id="imageDim" min="0" max="40" step="1" /></label>
+        </div>
+      </section>
+
+      <section class="card">
+        <h2>Detection</h2>
+        <div class="sliders">
+          <label><span>Sensitivity</span><output id="sensitivity-out"></output>
+            <input type="range" id="sensitivity" min="0" max="100" step="1" /></label>
+        </div>
+        <p class="hint">Higher darkens more pages. Lower only darkens very bright pages.</p>
+        <label class="row">
+          <span>
+            <b>Fix dark logos and formulas</b>
+            <small>Shows dark images on transparent backgrounds inverted, so they stay visible.</small>
+          </span>
+          <span class="switch"><input type="checkbox" id="fixImages" /><span></span></span>
+        </label>
+      </section>
+
+      <section class="card">
+        <h2>Schedule</h2>
+        <div class="choices" id="schedule">
+          <label><input type="radio" name="schedule" value="always" /> Always</label>
+          <label><input type="radio" name="schedule" value="system" /> Only while my system is in dark mode</label>
+          <label class="inline"><input type="radio" name="schedule" value="time" /> Between
+            <input type="time" id="scheduleFrom" /> and <input type="time" id="scheduleTo" /></label>
+        </div>
+      </section>
+
+      <section class="card">
+        <h2>Sites</h2>
+        <p class="hint">Sites set to <b>Auto</b> are darkened only when they are bright. Choose <b>Always</b> or <b>Never</b> to override.</p>
+        <form class="add-site" id="add-site">
+          <input type="text" id="new-host" placeholder="example.com" autocomplete="off" spellcheck="false" />
+          <select id="new-mode">
+            <option value="on">Always</option>
+            <option value="off">Never</option>
+          </select>
+          <button type="submit" class="btn">Add</button>
+        </form>
+        <ul class="sites" id="sites"></ul>
+        <p class="empty" id="sites-empty">No site overrides yet.</p>
+        <div class="row">
+          <span><b>Remembered sites</b>
+            <small id="learned-count">Dusk remembers which sites needed darkening to avoid a white flash.</small></span>
+          <button class="btn subtle" id="forget">Forget</button>
+        </div>
+      </section>
+
+      <section class="card">
+        <h2>Backup</h2>
+        <div class="buttons">
+          <button class="btn subtle" id="export">Export settings</button>
+          <label class="btn subtle">Import settings<input type="file" id="import" accept="application/json,.json" hidden /></label>
+          <button class="btn danger" id="reset">Reset to defaults</button>
+        </div>
+        <p class="hint" id="backup-msg"></p>
+      </section>
+
+      <footer>
+        <span><kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>D</kbd> toggles the current site ·
+          <button class="link" id="shortcuts">Change shortcut</button></span>
+        <span id="version"></span>
+      </footer>
+    </div>
+    <script src="options.js"></script>
+  </body>
+</html>

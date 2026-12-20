@@ -129,8 +129,12 @@ export class InlineStyler {
   }
 
   /** Put every original inline value back. */
-  restoreAll(): void {
-    document.querySelectorAll(INLINE_SELECTOR).forEach((el) => {
+  restoreAll(roots: Iterable<Document | ShadowRoot> = [document]): void {
+    for (const root of roots) this.restore(root);
+  }
+
+  private restore(root: Document | ShadowRoot): void {
+    root.querySelectorAll(INLINE_SELECTOR).forEach((el) => {
       const saved = this.saved.get(el as Styled);
       if (!saved) return;
       const style = (el as Styled).style;
@@ -144,8 +148,10 @@ export class InlineStyler {
   }
 
   /** Re-apply with a new palette. */
-  refresh(): void {
-    this.restoreAll();
-    this.processTree(document);
+  refresh(roots: Iterable<Document | ShadowRoot> = [document]): void {
+    for (const root of roots) {
+      this.restore(root);
+      this.processTree(root);
+    }
   }
 }

@@ -21,6 +21,9 @@ function copyStatic() {
   mkdirSync(join(dist, 'popup'), { recursive: true });
   cpSync(join(root, 'src/popup/popup.html'), join(dist, 'popup/popup.html'));
   cpSync(join(root, 'src/popup/popup.css'), join(dist, 'popup/popup.css'));
+  mkdirSync(join(dist, 'options'), { recursive: true });
+  cpSync(join(root, 'src/options/options.html'), join(dist, 'options/options.html'));
+  cpSync(join(root, 'src/options/options.css'), join(dist, 'options/options.css'));
   cpSync(join(root, 'assets/icons'), join(dist, 'icons'), { recursive: true });
 }
 
@@ -30,6 +33,7 @@ const options = {
     'page-hook': 'src/content/page-hook.ts',
     background: 'src/background/service-worker.ts',
     'popup/popup': 'src/popup/popup.ts',
+    'options/options': 'src/options/options.ts',
   },
   absWorkingDir: root,
   outdir: dist,

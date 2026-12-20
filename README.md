@@ -10,20 +10,23 @@
 
 Most dark mode extensions darken *everything*: pages that are already dark get mangled, sites with their own dark theme get a worse synthetic one, and colors turn muddy. Dusk works differently:
 
-- **Only bright pages get darkened.** Dusk looks at what's actually painted on screen. Pages that are already dark are left alone.
-- **A site's own dark theme comes first.** If a site ships a dark theme (`prefers-color-scheme: dark`, `color-scheme: light dark`), Dusk switches *that* on instead of generating one. GitHub, MDN and many docs sites look exactly as their designers intended.
+- **Only bright pages get darkened.** Dusk looks at what's actually painted on screen. Pages that are already dark are left alone, while a white shop page with a dark hero banner on top is still recognized as bright.
+- **A site's own dark theme comes first.** If a site ships a dark theme, Dusk switches *that* on instead of generating one — whether it's behind `prefers-color-scheme: dark` (GitHub, MDN, React docs) or a root class/attribute like `class="dark"` or `data-theme="dark"` (Tailwind, Vue, Docusaurus, Bootstrap, MkDocs). Those sites look exactly as their designers intended.
 - **Colors keep their identity.** Colors are remapped in the OKLCH color space: an orange button stays orange, a blue link becomes a lighter blue that's readable on dark, a pale yellow warning box becomes a dark amber one.
-- **Depth is preserved.** Light gray panels become slightly raised dark surfaces, dark footers stay dark, translucent overlays are inverted where it makes sense.
-- **Calm, warm grays.** The default *Graphite* theme uses the warm dark gray of modern desktop apps (`#262624`) — not pitch black, not washed out.
+- **Depth is preserved, like a native dark theme.** Cards, menus and sticky bars that float on a drop shadow become a step lighter than the page (elevation, the way native dark UIs show depth). Light gray panels become slightly raised surfaces, dark footers stay dark, and the dimming layer behind a dialog stays dark instead of turning into a light haze.
+- **Calm, warm grays.** The default *Graphite* theme uses the warm dark gray of modern desktop apps (`#262624`) — not pitch black, not washed out. *Adaptive* tints the grays with each site's own brand color, so a blue site gets blue-tinged grays.
+- **Logos, icons and formulas stay visible.** Black wordmarks, line icons (including CSS mask icons and SVG sprites) and math formulas are recolored: dark ink becomes light, brand colors keep their hue. Dark product photos cut out on a transparent background get a light tile instead of vanishing on the dark page. Photos and colorful images are left alone.
+- **Works with web components.** Styles inside open shadow roots (Lit, Shoelace, …) are themed too.
 - **No white flash.** Dusk remembers which sites needed darkening and applies the theme before the first paint on the next visit.
-- **Lightweight.** ~30 KB content script, no frameworks, no DOM injection (styles go through `adoptedStyleSheets`), work only happens when the page changes.
+- **Lightweight.** ~50 KB content script, no frameworks, no DOM injection (styles go through `adoptedStyleSheets`), work only happens when the page changes.
 
 ## How it works
 
 1. **Detection.** Once the DOM is ready, Dusk samples a grid of points across the viewport and resolves the background actually visible at each spot (images and videos are ignored). If most of it is bright, the page gets darkened. This runs with Dusk's own styles briefly disabled inside a single task, so it never flickers.
-2. **Native dark theme.** While reading the page's stylesheets, Dusk collects any rules inside `@media (prefers-color-scheme: dark)`. If there are enough, it enables them and verifies that the page is now dark.
+2. **Native dark theme.** While reading the page's stylesheets, Dusk collects rules inside `@media (prefers-color-scheme: dark)` and counts selectors that depend on a root switch such as `.dark` or `[data-theme=dark]`. It tries the most likely candidate and keeps it only if the page really turns dark. If the page's own scripts keep removing the switch, Dusk backs off after a few rounds instead of fighting.
 3. **Synthesized dark theme.** Otherwise, every stylesheet gets a *mirror*: same selectors, same cascade (media queries, layers, `!important`), transformed colors. Each color is mapped by its role — background, text, border, shadow — because the same light gray must become a dark surface as a background but stay light as text. Design tokens (CSS custom properties) get role-specific copies, so `--gray-900` can be light text in one place and a dark footer in another. Channel triplets used by Bootstrap, Tailwind and shadcn/ui (`255, 255, 255`, `0 0% 100%`) are handled too.
-4. **Keeping up.** A `MutationObserver` handles new styles, inline styles and legacy color attributes; a tiny main-world hook catches CSS-in-JS libraries that add rules via `insertRule()`. Cross-origin stylesheets, whose rules a page can't read, are fetched by the extension and mirrored the same way.
+4. **Keeping up.** A `MutationObserver` handles new styles, inline styles and legacy color attributes; a tiny main-world hook catches CSS-in-JS libraries that add rules via `insertRule()` and reports new shadow roots. Cross-origin stylesheets, whose rules a page can't read, are fetched by the extension and mirrored the same way. Mirrors are shared, so a stylesheet used by hundreds of components is processed once.
+5. **Images and icons.** Images that could hide dark artwork are drawn into a small canvas and their pixels counted. Black-and-white artwork is inverted; colored logos are recolored pixel by pixel (or, for SVG, color by color) so brand colors keep their hue; dark cut-out photos get a light tile. The result is shown with CSS `content: url()`, without touching the page's DOM. Inline SVG images inside CSS and icons drawn with `mask-image` are recolored too.
 
 ## Install
 
@@ -46,8 +49,10 @@ Click the toolbar icon to:
 
 - see what Dusk did on the current page,
 - set the site to **Auto** (default), **Always** or **Never**,
-- pick a theme: **Graphite**, **Dim** or **Midnight**,
+- pick a theme: **Graphite** (warm gray), **Dim** (lighter), **Midnight** (deep blue-black), **Slate** (cool blue-gray) or **Adaptive** (tinted with the site's brand color),
 - adjust brightness, contrast, image dimming and detection sensitivity.
+
+**All settings** opens the options page with the full site list, a schedule (always, only while the system is in dark mode, or between two times), the logo/formula fix, and settings export/import.
 
 <kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>D</kbd> toggles dark mode on the current site (change it at `chrome://extensions/shortcuts`).
 
@@ -72,15 +77,19 @@ src/
   content/      content script: detection, stylesheet mirroring, inline styles, CSSOM hook
   background/   service worker: defaults, cross-origin CSS fetching, keyboard shortcut
   popup/        toolbar popup
-  shared/       settings, themes, message types
+  options/      settings page
+  shared/       settings, themes, schedule, message types, shared UI helpers
 test/           unit tests, test pages, visual test runner
 ```
 
 ## Known limitations
 
 - Pages drawn on `<canvas>` (e.g. Google Docs) can't be restyled.
-- Logos and diagrams delivered as dark images on transparent backgrounds stay dark.
-- Styles inside shadow DOM (web components) are not themed yet.
+- Closed shadow roots can't be reached by extensions; their styles stay as they are.
+- Dark images on an opaque white background (e.g. scanned diagrams) are not inverted, to avoid touching screenshots and photos.
+- Sites whose dark theme is only switched by JavaScript state (not a root class/attribute or media query) get the synthesized theme.
+- Text drawn over a background *image* (promo tiles) is made light like all text, which can be hard to read on very light images.
+- A light iframe (e.g. a consent dialog) on a darkened page may get a gray backdrop: Chromium paints an opaque canvas behind frames whose color scheme differs from the page.
 
 ## Privacy
 

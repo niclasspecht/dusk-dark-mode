@@ -3,6 +3,7 @@ export type ActiveMode = 'off' | 'transform' | 'native';
 
 export type StatusReason =
   | 'disabled' // extension switched off globally
+  | 'scheduled' // outside the user's schedule
   | 'site-off' // user turned it off for this site
   | 'site-on' // user forced it on for this site
   | 'dark' // page is already dark (or has its own dark mode active)
@@ -22,9 +23,15 @@ export interface PageStatus {
 
 export type Message =
   | { type: 'get-status' }
-  | { type: 'fetch-css'; url: string };
+  | { type: 'fetch-css'; url: string }
+  | { type: 'fetch-image'; url: string };
 
 export interface FetchCssResponse {
   ok: boolean;
   text?: string;
+}
+
+export interface FetchImageResponse {
+  ok: boolean;
+  dataUrl?: string;
 }

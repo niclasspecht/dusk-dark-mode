@@ -18,6 +18,10 @@ export interface Sample {
   canvasShare: number;
   /** The page declares `color-scheme: light dark`, i.e. it has a dark variant for light-dark(). */
   supportsDarkScheme: boolean;
+  /** Lightness of the page background (html/body), null if see-through. */
+  canvas: number | null;
+  /** OKLCH hue of the site's accent color, null if it has none. */
+  brandHue: number | null;
 }
 
 /** OKLCH lightness from which a background counts as bright (#c4c4c4 ≈ 0.82). */
@@ -29,14 +33,22 @@ type Hit = { l: number } | 'media' | null;
 
 const MEDIA_TAGS = new Set(['IMG', 'VIDEO', 'CANVAS', 'IFRAME', 'EMBED', 'OBJECT', 'PICTURE']);
 
-function canvasLightness(): number {
+/** Below this alpha a layer is treated as see-through (modal backdrops, frosted headers). */
+const OPAQUE = 0.9;
+
+/**
+ * Lightness of the page background, or null when it is see-through: an
+ * iframe without a background shows whatever is behind it.
+ */
+function canvasLightness(): number | null {
   const root = document.documentElement;
   const body = document.body;
   for (const el of [root, body]) {
     if (!el) continue;
     const c = parseColor(getComputedStyle(el).backgroundColor);
-    if (c && c.a >= 0.5) return c.l;
+    if (c && c.a >= OPAQUE) return c.l;
   }
+  if (window !== window.top) return null;
   // Nothing set: the browser paints its default canvas.
   const scheme = getComputedStyle(root).colorScheme;
   const prefersDark = matchMedia('(prefers-color-scheme: dark)').matches;
@@ -45,22 +57,18 @@ function canvasLightness(): number {
 }
 
 /**
- * @param originalBackground returns an element's background color from
- *   before Dusk touched its inline style, so analysis sees the page's own colors.
- */
-/**
  * The page's main background: the most common bright lightness. The canvas
  * (html/body background) gets extra weight because it is what everything
  * else sits on, even when cards and banners cover most of the viewport.
  */
-function dominant(bright: number[], canvas: number): number {
+function dominant(bright: number[], canvas: number | null): number {
   if (!bright.length) return 1;
   const counts = new Map<number, number>();
   for (const l of bright) {
     const key = Math.round(l * 100);
     counts.set(key, (counts.get(key) ?? 0) + 1);
   }
-  if (canvas >= BRIGHT) {
+  if (canvas !== null && canvas >= BRIGHT) {
     const key = Math.round(canvas * 100);
     counts.set(key, (counts.get(key) ?? 0) + 4);
   }
@@ -73,14 +81,30 @@ function dominant(bright: number[], canvas: number): number {
     }
   }
   // Use the exact value of a sample in that bucket rather than the rounded key.
-  const exact = [...bright, canvas].find((l) => Math.round(l * 100) === best);
+  const exact = bright.find((l) => Math.round(l * 100) === best);
   return exact ?? best / 100;
 }
 
+/**
+ * @param originalBackground returns an element's background color from
+ *   before Dusk touched its inline style, so analysis sees the page's own colors.
+ */
 export function sampleViewport(originalBackground?: (el: Element) => string | null): Sample {
   const width = innerWidth;
   const height = innerHeight;
   const memo = new Map<Element, Hit>();
+  const opacityMemo = new Map<Element, number>();
+
+  /** Effective opacity including ancestors (opacity:0 menus and dimmed overlays are see-through). */
+  const opacityOf = (el: Element | null): number => {
+    if (!el || el === document.documentElement) return 1;
+    let o = opacityMemo.get(el);
+    if (o === undefined) {
+      o = parseFloat(getComputedStyle(el).opacity) * opacityOf(el.parentElement);
+      opacityMemo.set(el, o);
+    }
+    return o;
+  };
 
   const hitFor = (el: Element): Hit => {
     let hit = memo.get(el);
@@ -90,7 +114,7 @@ export function sampleViewport(originalBackground?: (el: Element) => string | nu
     else if (el !== document.documentElement && el !== document.body) {
       const cs = getComputedStyle(el);
       const c = parseColor(originalBackground?.(el) ?? cs.backgroundColor);
-      if (c && c.a >= 0.5) hit = { l: c.l };
+      if (c && c.a >= OPAQUE && c.a * opacityOf(el) >= OPAQUE) hit = { l: c.l };
       else if (cs.backgroundImage.includes('url(')) hit = 'media';
     }
     memo.set(el, hit);
@@ -106,7 +130,7 @@ export function sampleViewport(originalBackground?: (el: Element) => string | nu
       for (let c = 0; c < COLS; c++) {
         const x = ((c + 0.5) / COLS) * width;
         const y = ((r + 0.5) / ROWS) * height;
-        let l = canvas;
+        let l: number | null = canvas;
         let media = false;
         const stack = document.elementsFromPoint(x, y);
         // Nothing but <html>/<body> at this spot: no content rendered here (yet).
@@ -122,19 +146,100 @@ export function sampleViewport(originalBackground?: (el: Element) => string | nu
             break;
           }
         }
-        if (!media) values.push(l);
         if (bare) canvasHits++;
+        if (!media && l !== null) values.push(l);
       }
     }
   }
-  if (values.length < 5) values.push(canvas);
+  if (values.length < 5 && canvas !== null) values.push(canvas);
 
   const bright = values.filter((l) => l >= BRIGHT);
+  const total = COLS * ROWS;
   return {
-    lightRatio: bright.length / values.length,
+    canvas,
+    brandHue: brandHue(),
+    lightRatio: values.length ? bright.length / values.length : 0,
     anchor: dominant(bright, canvas),
     points: values.length,
-    canvasShare: canvasHits / values.length,
+    canvasShare: canvasHits / total,
     supportsDarkScheme: /\blight\b/.test(scheme) && /\bdark\b/.test(scheme),
   };
+}
+
+/** Minimum chroma for a color to count as a brand color rather than a tinted gray. */
+const BRAND_CHROMA = 0.07;
+const HUE_BUCKETS = 12;
+
+/**
+ * The site's accent hue: its theme-color meta tag, else the most common
+ * vivid color of links and buttons near the top of the page.
+ */
+export function brandHue(): number | null {
+  const meta = document.querySelector<HTMLMetaElement>('meta[name="theme-color" i]:not([media*="dark"])');
+  const declared = meta && parseColor(meta.content.trim());
+  if (declared && declared.c >= BRAND_CHROMA && declared.l > 0.25 && declared.l < 0.9) return declared.h;
+
+  const weights = new Array<number>(HUE_BUCKETS).fill(0);
+  const sums = Array.from({ length: HUE_BUCKETS }, () => [0, 0] as [number, number]);
+  const add = (value: string, w: number) => {
+    const c = parseColor(value);
+    if (!c || c.a < 0.5 || c.c < BRAND_CHROMA) return;
+    const b = Math.floor(((c.h % 360) + 360) % 360 / (360 / HUE_BUCKETS)) % HUE_BUCKETS;
+    const weight = w * c.c;
+    weights[b] += weight;
+    sums[b][0] += Math.cos((c.h * Math.PI) / 180) * weight;
+    sums[b][1] += Math.sin((c.h * Math.PI) / 180) * weight;
+  };
+  const els = document.querySelectorAll('a[href], button, [role="button"], header, nav');
+  const limit = Math.min(els.length, 80);
+  let total = 0;
+  for (let i = 0; i < limit; i++) {
+    const cs = getComputedStyle(els[i]);
+    add(cs.color, 1);
+    add(cs.backgroundColor, 2);
+    total++;
+  }
+  let best = -1;
+  for (let b = 0; b < HUE_BUCKETS; b++) if (best < 0 || weights[b] > weights[best]) best = b;
+  // Needs a real signal: a few vivid elements, not one stray colored link.
+  if (best < 0 || weights[best] < Math.max(0.4, total * 0.01)) return null;
+  const [x, y] = sums[best];
+  return ((Math.atan2(y, x) * 180) / Math.PI + 360) % 360;
+}
+
+/**
+ * Share of the whole document (not just the viewport) that sits on a bright
+ * background, weighted by area. Used when the first screen is a dark hero
+ * banner but the page below is white. Images are left out.
+ */
+export function documentBrightShare(originalBackground?: (el: Element) => string | null): number {
+  const body = document.body;
+  if (!body) return 0;
+  const minArea = innerWidth * innerHeight * 0.04;
+  let bright = 0;
+  let total = 0;
+  let visited = 0;
+  const visit = (el: Element, inherited: number | null, depth: number): number => {
+    const r = el.getBoundingClientRect();
+    const area = r.width * r.height;
+    if (area < minArea || ++visited > 400) return 0;
+    let own = inherited;
+    if (MEDIA_TAGS.has(el.tagName)) own = null;
+    else if (el !== body) {
+      const cs = getComputedStyle(el);
+      const c = parseColor(originalBackground?.(el) ?? cs.backgroundColor);
+      if (c && c.a >= OPAQUE) own = c.l;
+      else if (cs.backgroundImage.includes('url(')) own = null;
+    }
+    let covered = 0;
+    if (depth < 7) for (const child of el.children) covered += visit(child, own, depth + 1);
+    const rest = Math.max(0, area - covered);
+    if (own !== null) {
+      total += rest;
+      if (own >= BRIGHT) bright += rest;
+    }
+    return area;
+  };
+  visit(body, canvasLightness(), 0);
+  return total ? bright / total : 0;
 }

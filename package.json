@@ -1,6 +1,6 @@
 {
   "name": "dusk-dark-mode",
-  "version": "0.1.0",
+  "version": "0.3.0",
   "private": true,
   "description": "A smart, lightweight dark mode for bright websites. Leaves existing dark themes alone and keeps accent colors intact.",
   "license": "MIT",

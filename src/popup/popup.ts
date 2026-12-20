@@ -1,17 +1,13 @@
-import { formatColor } from '../color/convert.ts';
 import type { Message, PageStatus } from '../shared/messages.ts';
 import {
   hostKey,
   loadSettings,
   saveSettings,
   siteModeFor,
-  THEMES,
   type Settings,
   type SiteMode,
-  type ThemeId,
 } from '../shared/settings.ts';
-
-const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
+import { $, buildThemeButtons, formatSlider, markChecked } from '../shared/ui.ts';
 
 const STATUS_TEXT: Record<PageStatus['reason'], [text: string, tone: string]> = {
   bright: ['Darkened because this page is bright', 'on'],
@@ -20,6 +16,7 @@ const STATUS_TEXT: Record<PageStatus['reason'], [text: string, tone: string]> = 
   'site-on': ['Always dark on this site', 'on'],
   'site-off': ['Off for this site', 'off'],
   disabled: ['Dusk is paused everywhere', 'off'],
+  scheduled: ['Paused by your schedule', 'off'],
   pending: ['Checking this page…', 'off'],
 };
 
@@ -57,34 +54,10 @@ function render() {
     b.setAttribute('aria-checked', String(b.dataset.mode === mode));
     b.disabled = !host;
   }
-  for (const b of $('themes').querySelectorAll('button')) {
-    b.setAttribute('aria-checked', String(b.dataset.theme === settings.theme));
-  }
+  markChecked($('themes'), 'theme', settings.theme);
   for (const key of ['brightness', 'contrast', 'imageDim', 'sensitivity'] as const) {
     $<HTMLInputElement>(key).value = String(settings[key]);
     $(`${key}-out`).textContent = formatSlider(key, settings[key]);
-  }
-}
-
-function formatSlider(key: string, v: number): string {
-  if (key === 'imageDim') return v ? `${v}%` : 'Off';
-  const d = v - 50;
-  return d === 0 ? 'Default' : `${d > 0 ? '+' : ''}${d}`;
-}
-
-function buildThemes() {
-  const box = $('themes');
-  for (const [id, t] of Object.entries(THEMES)) {
-    const b = document.createElement('button');
-    b.dataset.theme = id;
-    b.setAttribute('role', 'radio');
-    const sw = document.createElement('span');
-    sw.className = 'swatch';
-    sw.style.background = formatColor({ l: t.base, c: t.tint, h: t.hue, a: 1 });
-    sw.style.setProperty('--sw-text', formatColor({ l: t.text, c: t.tint, h: t.hue, a: 1 }));
-    b.append(sw, t.label);
-    b.addEventListener('click', () => update({ theme: id as ThemeId }));
-    box.append(b);
   }
 }
 
@@ -103,8 +76,8 @@ async function main() {
   host = hostKey(tab?.url);
   settings = await loadSettings();
   $('host').textContent = host === 'file://' ? 'Local file' : host ?? 'This page';
-  $('version').textContent = `v${chrome.runtime.getManifest().version}`;
-  buildThemes();
+  $('settings').addEventListener('click', () => chrome.runtime.openOptionsPage());
+  buildThemeButtons($('themes'), (theme) => update({ theme }));
   render();
   refreshStatus();
 

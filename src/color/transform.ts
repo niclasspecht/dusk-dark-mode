@@ -5,7 +5,7 @@ import { parseColor } from './parse.ts';
  * What a color is used for. The same light gray needs to become a dark
  * surface when it is a background, but stays light when it is text.
  */
-export type Role = 'bg' | 'text' | 'border' | 'shadow' | 'accent' | 'auto';
+export type Role = 'bg' | 'raised' | 'scrim' | 'text' | 'border' | 'shadow' | 'accent' | 'auto';
 
 export interface Palette {
   /** Lightness a white page background becomes. */
@@ -91,9 +91,25 @@ function mapBg(c: Oklch, p: Palette): Oklch {
   return { l, ...chromaFor(c, p, 0.06, v), a: c.a };
 }
 
+/** How much lighter a raised surface (card, menu, sticky header with a drop shadow) is than the page. */
+export const RAISE = 0.042;
+
+/**
+ * Surfaces that float above the page. On a light page a white card is set
+ * apart by its shadow; on a dark one shadows barely show, so native dark
+ * themes make raised surfaces a little lighter instead.
+ */
+function mapRaised(c: Oklch, p: Palette): Oklch {
+  const m = mapBg(c, p);
+  if (c.c >= 0.03 || c.a < 0.9 || c.l < p.anchor - 0.12) return m;
+  return { ...m, l: m.l + RAISE };
+}
+
 function mapText(c: Oklch, p: Palette): Oklch {
   const w = smoothstep(0.04, 0.1, c.c);
   const l = lerp(textLightness(c.l, p), clamp(c.l, 0.72, 0.88), w);
+  // Gray text gets only part of the theme tint, so it reads as white, not as a color.
+  if (c.c < NEUTRAL_CHROMA) return { l, c: p.tint * 0.6, h: p.hue, a: c.a };
   return { l, ...chromaFor(c, p, 0.03, w), a: c.a };
 }
 
@@ -105,8 +121,19 @@ function mapBorder(c: Oklch, p: Palette): Oklch {
 }
 
 function mapShadow(c: Oklch, p: Palette): Oklch {
-  if (c.l < 0.5) return { ...c, a: Math.min(1, c.a * 1.25) };
+  // Dark shadows stay; so do translucent mid grays (dimming layers).
+  if (c.l < 0.5 || (c.a < 1 && c.c < 0.03 && c.l < 0.7)) return { ...c, a: Math.min(1, c.a * 1.25) };
   return mapBg(c, p);
+}
+
+/**
+ * Dimming layers behind dialogs. On a white page a gray layer at half
+ * opacity darkens the page; on a dark page it would lighten it, so grays
+ * become near-black.
+ */
+function mapScrim(c: Oklch, p: Palette): Oklch {
+  if (c.c < 0.03 && c.l < 0.75) return { l: Math.min(c.l, 0.12), c: p.tint, h: p.hue, a: Math.min(1, c.a * 1.15) };
+  return mapShadow(c, p);
 }
 
 function mapAccent(c: Oklch, p: Palette): Oklch {
@@ -122,16 +149,40 @@ export function transformOklch(c: Oklch, role: Role, p: Palette): Oklch {
   switch (role) {
     case 'bg':
       return mapBg(c, p);
+    case 'raised':
+      return mapRaised(c, p);
     case 'text':
       return mapText(c, p);
     case 'border':
       return mapBorder(c, p);
     case 'shadow':
       return mapShadow(c, p);
+    case 'scrim':
+      return mapScrim(c, p);
     case 'accent':
     case 'auto':
       return mapAccent(c, p);
   }
+}
+
+/**
+ * Colors inside artwork (SVG logos and icons, recolored images). Dark
+ * neutrals become light like text, dark colors are lifted but keep their hue,
+ * bright colors stay. Light neutrals (white shapes) become dark surfaces only
+ * when `mapLight` is set: a white icon may sit on a colored button.
+ */
+export function transformArt(c: Oklch, p: Palette, mapLight: boolean): Oklch {
+  if (c.a === 0) return c;
+  const w = smoothstep(0.03, 0.08, c.c);
+  if (w === 0) {
+    // Neutral: dark ink becomes text-light, light shapes become surfaces.
+    if (c.l >= 0.6) return mapLight ? mapBg(c, p) : c;
+    return mapText(c, p);
+  }
+  // Colored: lift dark colors until they read on the dark page, keep the hue.
+  const lifted = Math.max(c.l, 0.62 + c.l * 0.1);
+  const neutral = c.l >= 0.6 ? (mapLight ? mapBg(c, p) : c) : mapText(c, p);
+  return { l: lerp(neutral.l, lifted, w), c: lerp(neutral.c, c.c, w), h: w > 0.5 ? c.h : neutral.h, a: c.a };
 }
 
 /** Parses, transforms and serializes one color. Returns null if `input` is not a concrete color. */

@@ -1,6 +1,6 @@
 {
   "manifest_version": 3,
-  "name": "Dusk – Smart Dark Mode",
+  "name": "Dusk \u2013 Smart Dark Mode",
   "short_name": "Dusk",
   "version": "0.0.0",
   "description": "Dark mode only where it's needed: darkens bright websites, keeps accent colors, leaves existing dark themes alone.",
@@ -22,12 +22,20 @@
   "background": {
     "service_worker": "background.js"
   },
-  "permissions": ["storage"],
-  "host_permissions": ["<all_urls>"],
+  "permissions": [
+    "storage"
+  ],
+  "host_permissions": [
+    "<all_urls>"
+  ],
   "content_scripts": [
     {
-      "matches": ["<all_urls>"],
-      "js": ["page-hook.js"],
+      "matches": [
+        "<all_urls>"
+      ],
+      "js": [
+        "page-hook.js"
+      ],
       "run_at": "document_start",
       "all_frames": true,
       "match_about_blank": true,
@@ -35,8 +43,12 @@
       "world": "MAIN"
     },
     {
-      "matches": ["<all_urls>"],
-      "js": ["content.js"],
+      "matches": [
+        "<all_urls>"
+      ],
+      "js": [
+        "content.js"
+      ],
       "run_at": "document_start",
       "all_frames": true,
       "match_about_blank": true,
@@ -45,8 +57,14 @@
   ],
   "commands": {
     "toggle-site": {
-      "suggested_key": { "default": "Alt+Shift+D" },
+      "suggested_key": {
+        "default": "Alt+Shift+D"
+      },
       "description": "Toggle dark mode on the current site"
     }
+  },
+  "options_ui": {
+    "page": "options/options.html",
+    "open_in_tab": true
   }
 }

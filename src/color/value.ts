@@ -1,5 +1,6 @@
 import { hslToSrgb, oklchToRgb255, srgbToOklch } from './convert.ts';
 import { isColorFunction, isNamedColor } from './parse.ts';
+import { decodeSvgDataUrl, DECORATION_SIZE, recolorSvg, svgDataUrl, svgSize } from './svg.ts';
 import { transformColorString, transformOklch, type Palette, type Role } from './transform.ts';
 
 /**
@@ -16,9 +17,11 @@ import { transformColorString, transformOklch, type Palette, type Role } from '.
 
 const ROLE_PREFIX: Partial<Record<Role, string>> = {
   bg: '--dk-b-',
+  raised: '--dk-b-',
   text: '--dk-t-',
   border: '--dk-l-',
   shadow: '--dk-s-',
+  scrim: '--dk-s-',
 };
 
 export interface RewriteContext {
@@ -115,7 +118,7 @@ function rewrite(value: string, role: Role, ctx: RewriteContext): string {
 
 function rewriteFunction(name: string, inner: string, whole: string, role: Role, ctx: RewriteContext): string {
   const lower = name.toLowerCase();
-  if (lower === 'url') return whole;
+  if (lower === 'url') return rewriteUrl(inner, whole, ctx);
   if (lower === 'var') {
     const [rawName, fallback] = splitFirstComma(inner);
     const varName = rawName.trim();
@@ -128,6 +131,24 @@ function rewriteFunction(name: string, inner: string, whole: string, role: Role,
     if (mapped) return mapped;
   }
   return `${name}(${rewrite(inner, role, ctx)})`;
+}
+
+/**
+ * Inline SVG images in CSS (icons, chevrons, decorative shapes as
+ * `url("data:image/svg+xml,…")`) get their colors mapped too, so a dark
+ * icon doesn't vanish on the dark page. Other URLs stay untouched.
+ */
+function rewriteUrl(inner: string, whole: string, ctx: RewriteContext): string {
+  let s = inner.trim();
+  const q = s[0];
+  if (q === '"' || q === "'") {
+    if (s.length < 2 || s[s.length - 1] !== q) return whole;
+    s = s.slice(1, -1).replace(/\\(.)/g, '$1');
+  }
+  const svg = decodeSvgDataUrl(s);
+  if (!svg) return whole;
+  const out = recolorSvg(svg, ctx.palette, { mapLight: svgSize(svg) >= DECORATION_SIZE });
+  return out === svg ? whole : `url("${svgDataUrl(out)}")`;
 }
 
 /** Map every color inside a property value for the given role. Cached. */
@@ -228,7 +249,8 @@ export function mirrorCustomProperty(name: string, value: string, ctx: RewriteCo
     [roleVarName(name, 'text')!, rewriteCustom(value, 'text', ctx)],
     [roleVarName(name, 'border')!, rewriteCustom(value, 'border', ctx)],
   ];
-  if (/\d(px|rem|em)\b|shadow/i.test(name + value)) {
+  // Shadow copies also serve translucent fills of modal backdrops (see mirror.ts).
+  if (/\d(px|rem|em)\b|shadow|backdrop|overlay|scrim|rgba|hsla|\/|#[0-9a-f]{8}\b/i.test(name + value)) {
     decls.push([roleVarName(name, 'shadow')!, rewriteCustom(value, 'shadow', ctx)]);
   }
   return decls;

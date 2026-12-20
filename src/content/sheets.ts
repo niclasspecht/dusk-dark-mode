@@ -3,20 +3,23 @@ import type { FetchCssResponse, Message } from '../shared/messages.ts';
 import { mirrorSheet, type DeclResult, type SheetMirror } from './mirror.ts';
 
 /**
- * Tracks every stylesheet of the document and keeps one constructed
- * "mirror" sheet per source sheet in document.adoptedStyleSheets, after all
- * page styles and in the same order as the sources. Nothing is inserted
- * into the page's DOM.
+ * Keeps one constructed "mirror" sheet per page stylesheet and adopts the
+ * mirrors after the page's own styles, in the same order as their sources.
+ * Nothing is inserted into the page's DOM.
+ *
+ * A Scope is a styling boundary: the document or a shadow root of a web
+ * component. Mirrors live in a shared SheetRegistry, so a stylesheet that
+ * many components share (common with Lit) is processed once and its mirror
+ * is adopted by all of them.
  */
 
 export type SheetMode = 'transform' | 'native';
+type StyleRoot = Document | ShadowRoot;
 
 interface Source {
   sheet: CSSStyleSheet;
   /** Wrapping at-rules (from <link media>, @import media/layer). */
   wrappers: string[];
-  /** Sheets whose rules can't be read (cross-origin) are fetched and re-parsed. */
-  crossOrigin: boolean;
 }
 
 interface Entry {
@@ -24,22 +27,26 @@ interface Entry {
   data: SheetMirror | null;
   applied: string | null;
   ruleCount: number;
+  generation: number;
+  /** Used by several identical component stylesheets. */
+  shared?: boolean;
 }
 
 /** Debug counters (read by the debug build only). */
 export const stats = { computes: 0, computeMs: 0 };
 
-const EMPTY: SheetMirror = { transform: '', native: '', nativeWeight: 0, full: true };
+const EMPTY: SheetMirror = { transform: '', native: '', nativeWeight: 0, full: true, classThemes: {}, maskIcons: [], imageIcons: [] };
 
-export class SheetManager {
-  private entries = new Map<CSSStyleSheet, Entry>();
-  private dirty = new Set<CSSStyleSheet>();
-  private allDirty = true;
+export class SheetRegistry {
+  private entries = new WeakMap<CSSStyleSheet, Entry>();
+  private dirty = new WeakSet<CSSStyleSheet>();
+  private generation = 0;
   private cache = new WeakMap<CSSRule, DeclResult>();
-  private ours = new Set<CSSStyleSheet>();
-  private order: CSSStyleSheet[] = [];
+  private ours = new WeakSet<CSSStyleSheet>();
   private fetched = new Map<string, CSSStyleSheet[] | 'pending' | 'failed'>();
-  readonly base = new CSSStyleSheet();
+  /** Entries of component <style> elements, shared by identical text (see shareKey). */
+  private shared = new Map<string, Entry>();
+  private unshared = new WeakSet<CSSStyleSheet>();
   mode: SheetMode | null = null;
 
   private getCtx: () => RewriteContext;
@@ -48,37 +55,54 @@ export class SheetManager {
   constructor(getCtx: () => RewriteContext, onAsyncUpdate: () => void) {
     this.getCtx = getCtx;
     this.onAsyncUpdate = onAsyncUpdate;
-    this.ours.add(this.base);
   }
 
   /** Forget all mirrored output, e.g. after the palette changed. */
   invalidate(): void {
     this.cache = new WeakMap();
-    this.allDirty = true;
+    this.generation++;
   }
 
+  /**
+   * Web components usually stamp the same <style> into every instance's
+   * shadow root (hundreds on some shops). Those get one shared mirror.
+   */
+  private shareKey(src: Source): string | null {
+    const owner = src.sheet.ownerNode;
+    if (!(owner instanceof HTMLStyleElement) || this.unshared.has(src.sheet)) return null;
+    if (!(owner.getRootNode() instanceof ShadowRoot)) return null;
+    const text = owner.textContent ?? '';
+    if (!text || text.length > 200_000) return null;
+    return src.wrappers.join('|') + '\u0000' + text;
+  }
+
+  private newEntry(src: Source): Entry {
+    const entry: Entry = {
+      mirror: new CSSStyleSheet({ baseURL: src.sheet.href ?? document.baseURI }),
+      data: null,
+      applied: null,
+      ruleCount: -1,
+      generation: -1,
+    };
+    this.ours.add(entry.mirror);
+    return entry;
+  }
+
+  /** A sheet changed; null = some sheet changed, we don't know which. */
   markDirty(sheet: CSSStyleSheet | null): void {
     if (sheet) this.dirty.add(sheet);
-    else this.allDirty = true;
+    else this.generation++;
+  }
+
+  own(sheet: CSSStyleSheet): void {
+    this.ours.add(sheet);
   }
 
   isOurs(sheet: CSSStyleSheet): boolean {
     return this.ours.has(sheet);
   }
 
-  /** Total dark-theme weight the page ships across all sheets. */
-  nativeWeight(): number {
-    let w = 0;
-    for (const e of this.entries.values()) w += e.data?.nativeWeight ?? 0;
-    return w;
-  }
-
-  setDisabled(disabled: boolean): void {
-    this.base.disabled = disabled;
-    for (const e of this.entries.values()) e.mirror.disabled = disabled;
-  }
-
-  private collect(): Source[] {
+  collect(root: StyleRoot): Source[] {
     const out: Source[] = [];
     const add = (sheet: CSSStyleSheet, wrappers: string[], depth: number) => {
       if (sheet.disabled || this.ours.has(sheet)) return;
@@ -93,7 +117,7 @@ export class SheetManager {
       if (!rules) {
         if (sheet.href) {
           const parsed = this.fetched.get(sheet.href);
-          if (Array.isArray(parsed)) parsed.forEach((p) => out.push({ sheet: p, wrappers: w, crossOrigin: true }));
+          if (Array.isArray(parsed)) parsed.forEach((p) => out.push({ sheet: p, wrappers: w }));
           else if (!parsed) this.fetch(sheet.href);
         }
         return;
@@ -109,10 +133,10 @@ export class SheetManager {
           add(r.styleSheet, iw, depth + 1);
         }
       }
-      out.push({ sheet, wrappers: w, crossOrigin: false });
+      out.push({ sheet, wrappers: w });
     };
-    for (const sheet of Array.from(document.styleSheets)) add(sheet, [], 0);
-    for (const sheet of document.adoptedStyleSheets) add(sheet, [], 0);
+    for (const sheet of Array.from(root.styleSheets)) add(sheet, [], 0);
+    for (const sheet of root.adoptedStyleSheets) add(sheet, [], 0);
     return out;
   }
 
@@ -141,116 +165,171 @@ export class SheetManager {
     load(href, 0).then(
       (sheets) => {
         this.fetched.set(href, sheets);
-        this.allDirty = true;
+        this.generation++;
         this.onAsyncUpdate();
       },
       () => this.fetched.set(href, 'failed'),
     );
   }
 
-  private compute(src: Source, entry: Entry): void {
-    let rules: CSSRuleList;
+  /** Mirror entry for a source, recomputed only when the source changed. */
+  entryFor(src: Source): Entry {
+    let entry = this.entries.get(src.sheet);
+    let rules: CSSRuleList | null = null;
     try {
       rules = src.sheet.cssRules;
     } catch {
-      entry.data = EMPTY;
-      return;
+      /* unreadable */
     }
-    entry.ruleCount = rules.length;
-    const t = performance.now();
-    // Until a synthesized theme is actually needed, only collect the page's own dark theme.
-    entry.data = mirrorSheet(rules, this.getCtx(), this.cache, src.wrappers, this.mode !== 'transform');
-    stats.computeMs += performance.now() - t;
-    stats.computes++;
+    if (
+      entry?.shared &&
+      (this.dirty.has(src.sheet) || (entry.generation === this.generation && (rules?.length ?? -1) !== entry.ruleCount))
+    ) {
+      // This copy was changed through the CSSOM: it no longer matches its text.
+      this.unshared.add(src.sheet);
+      entry = undefined;
+    }
+    if (!entry) {
+      const key = this.shareKey(src);
+      entry = key ? this.shared.get(key) : undefined;
+      if (!entry) {
+        entry = this.newEntry(src);
+        if (key) {
+          entry.shared = true;
+          if (this.shared.size > 2000) this.shared.clear();
+          this.shared.set(key, entry);
+        }
+      }
+      this.entries.set(src.sheet, entry);
+    }
+    const stale =
+      !entry.data ||
+      entry.generation !== this.generation ||
+      this.dirty.has(src.sheet) ||
+      (rules?.length ?? -1) !== entry.ruleCount ||
+      (this.mode === 'transform' && !entry.data.full);
+    if (stale) {
+      this.dirty.delete(src.sheet);
+      entry.generation = this.generation;
+      entry.ruleCount = rules?.length ?? -1;
+      if (!rules) entry.data = EMPTY;
+      else {
+        const t = performance.now();
+        // Until a synthesized theme is actually needed, only collect the page's own dark theme.
+        entry.data = mirrorSheet(rules, this.getCtx(), this.cache, src.wrappers, this.mode !== 'transform');
+        stats.computeMs += performance.now() - t;
+        stats.computes++;
+      }
+    }
+    if (this.mode) {
+      const text = this.mode === 'native' ? entry.data!.native : entry.data!.transform;
+      if (text !== entry.applied) {
+        try {
+          entry.mirror.replaceSync(text);
+        } catch {
+          entry.mirror.replaceSync('');
+        }
+        entry.applied = text;
+      }
+    }
+    return entry;
+  }
+
+  /** Cheap check whether a source changed since its mirror was computed. */
+  changed(sheet: CSSStyleSheet): boolean {
+    const entry = this.entries.get(sheet);
+    if (!entry) return !sheet.disabled;
+    try {
+      return sheet.cssRules.length !== entry.ruleCount;
+    } catch {
+      return false; // cross-origin: tracked via fetch
+    }
+  }
+}
+
+export class Scope {
+  readonly root: StyleRoot;
+  private registry: SheetRegistry;
+  /** Our own sheets that go before the mirrors (base styles, image fixes). */
+  private bases: CSSStyleSheet[];
+  /** Our sheets currently adopted into the root, in order. */
+  private order: CSSStyleSheet[] = [];
+  private data: SheetMirror[] = [];
+
+  constructor(registry: SheetRegistry, root: StyleRoot, bases: CSSStyleSheet[] = []) {
+    this.registry = registry;
+    this.root = root;
+    this.bases = bases;
+    for (const b of bases) registry.own(b);
   }
 
   /** Bring every mirror up to date and make sure they are adopted in order. */
   sync(): void {
-    const sources = this.collect();
-    const seen = new Set<CSSStyleSheet>();
+    const mode = this.registry.mode;
     const order: CSSStyleSheet[] = [];
+    const data: SheetMirror[] = [];
+    const sources = this.registry.collect(this.root);
     for (const src of sources) {
-      seen.add(src.sheet);
-      let entry = this.entries.get(src.sheet);
-      if (!entry) {
-        entry = {
-          mirror: new CSSStyleSheet({ baseURL: src.sheet.href ?? document.baseURI }),
-          data: null,
-          applied: null,
-          ruleCount: -1,
-        };
-        this.ours.add(entry.mirror);
-        this.entries.set(src.sheet, entry);
-      }
-      let count = -1;
-      try {
-        count = src.sheet.cssRules.length;
-      } catch {
-        /* unreadable */
-      }
-      const stale = !entry.data || (this.mode === 'transform' && !entry.data.full);
-      if (stale || this.allDirty || this.dirty.has(src.sheet) || count !== entry.ruleCount) {
-        this.compute(src, entry);
-      }
-      if (this.mode) {
-        const text = this.mode === 'native' ? entry.data!.native : entry.data!.transform;
-        if (text !== entry.applied) {
-          try {
-            entry.mirror.replaceSync(text);
-          } catch {
-            entry.mirror.replaceSync('');
-          }
-          entry.applied = text;
-        }
-        if (text) order.push(entry.mirror);
-      }
+      const entry = this.registry.entryFor(src);
+      data.push(entry.data!);
+      if (mode && entry.applied) order.push(entry.mirror);
     }
-    for (const [sheet, entry] of this.entries) {
-      if (!seen.has(sheet)) {
-        this.entries.delete(sheet);
-        this.ours.delete(entry.mirror);
-      }
-    }
-    this.dirty.clear();
-    this.allDirty = false;
-    this.adopt(this.mode ? [this.base, ...order] : []);
+    this.data = data;
+    // A component that has no styles yet may be about to add its own, and
+    // some only do so while adoptedStyleSheets is empty. Stay out until then.
+    const unstyled = this.root instanceof ShadowRoot && !sources.length;
+    this.adopt(mode && !unstyled ? [...this.bases, ...order] : []);
   }
 
   private adopt(ours: CSSStyleSheet[]): void {
-    const current = document.adoptedStyleSheets;
-    const page = current.filter((s) => !this.ours.has(s) && !this.order.includes(s));
+    const current = this.root.adoptedStyleSheets;
+    // Keep everything we didn't put here ourselves (page sheets, temporary helpers).
+    const page = current.filter((s) => !this.order.includes(s) && !ours.includes(s));
     const next = [...page, ...ours];
-    if (next.length === current.length && next.every((s, i) => s === current[i])) {
-      this.order = ours;
-      return;
-    }
-    document.adoptedStyleSheets = next;
     this.order = ours;
+    if (next.length === current.length && next.every((s, i) => s === current[i])) return;
+    this.root.adoptedStyleSheets = next;
+  }
+
+  detach(): void {
+    this.adopt([]);
+  }
+
+  setDisabled(disabled: boolean): void {
+    for (const s of this.order) s.disabled = disabled;
+  }
+
+  /** What the page ships as its own dark theme, summed over this scope's sheets. */
+  nativeWeight(): number {
+    return this.data.reduce((w, d) => w + d.nativeWeight, 0);
+  }
+
+  /** Selector counts of class/attribute based dark themes (see mirror.ts). */
+  classThemes(): Record<string, number> {
+    const out: Record<string, number> = {};
+    for (const d of this.data) {
+      for (const [k, n] of Object.entries(d.classThemes)) out[k] = (out[k] ?? 0) + n;
+    }
+    return out;
+  }
+
+  /** Selectors of icon rules (see mirror.ts), over this scope's sheets. */
+  iconSelectors(): { mask: string[]; image: string[] } {
+    const mask: string[] = [];
+    const image: string[] = [];
+    for (const d of this.data) {
+      mask.push(...d.maskIcons);
+      image.push(...d.imageIcons);
+    }
+    return { mask, image };
   }
 
   /** Cheap check for changes the page made without us noticing. */
   needsSync(): boolean {
-    if (!this.mode) return false;
-    const current = document.adoptedStyleSheets;
+    if (!this.registry.mode) return false;
+    const current = this.root.adoptedStyleSheets;
     const tail = current.slice(current.length - this.order.length);
     if (this.order.some((s, i) => s !== tail[i])) return true;
-    for (const sheet of Array.from(document.styleSheets)) {
-      let length: number;
-      try {
-        length = sheet.cssRules.length;
-      } catch {
-        continue; // cross-origin: tracked via fetch
-      }
-      const entry = this.entries.get(sheet);
-      if (!entry) {
-        if (!sheet.disabled) return true;
-      } else if (length !== entry.ruleCount) return true;
-    }
-    return false;
-  }
-
-  detach(): void {
-    this.mode = null;
-    this.adopt([]);
+    return Array.from(this.root.styleSheets).some((s) => !this.registry.isOurs(s) && this.registry.changed(s));
   }
 }

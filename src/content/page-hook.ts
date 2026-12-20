@@ -1,13 +1,16 @@
-import { CSS_CHANGE_EVENT } from '../shared/events.ts';
+import { CSS_CHANGE_EVENT, SHADOW_EVENT } from '../shared/events.ts';
 
 /**
  * Runs in the page's own JavaScript world (not the isolated content-script
- * world) so it can see stylesheet changes made through the CSSOM, which no
- * DOM event reports: CSS-in-JS libraries (styled-components, Emotion …)
- * add rules with insertRule() and never touch the DOM.
+ * world) so it can see things no DOM event reports:
+ * - stylesheet changes through the CSSOM: CSS-in-JS libraries
+ *   (styled-components, Emotion …) add rules with insertRule() and never
+ *   touch the DOM;
+ * - new shadow roots of web components.
  *
- * It only reports that something changed; all processing happens in the
- * content script. Notifications are coalesced to one per sheet per microtask.
+ * It only reports; all processing happens in the content script. Events are
+ * composed so they reach the document from inside shadow trees, and
+ * coalesced to one per target per microtask.
  */
 (() => {
   const pending = new Set<EventTarget>();
@@ -17,16 +20,20 @@ import { CSS_CHANGE_EVENT } from '../shared/events.ts';
     queued = false;
     const targets = [...pending];
     pending.clear();
-    for (const t of targets) t.dispatchEvent(new CustomEvent(CSS_CHANGE_EVENT));
+    for (const t of targets) t.dispatchEvent(new CustomEvent(CSS_CHANGE_EVENT, { bubbles: true, composed: true }));
   };
 
-  const notify = (sheet: CSSStyleSheet | null | undefined) => {
-    const owner = sheet?.ownerNode;
-    pending.add(owner && owner.isConnected ? owner : document);
+  const notifyTarget = (target: EventTarget) => {
+    pending.add(target);
     if (!queued) {
       queued = true;
       queueMicrotask(flush);
     }
+  };
+
+  const notify = (sheet: CSSStyleSheet | null | undefined) => {
+    const owner = sheet?.ownerNode;
+    notifyTarget(owner && owner.isConnected ? owner : document);
   };
 
   const wrap = <T extends object>(proto: T, name: string, sheetOf: (self: any) => CSSStyleSheet | null | undefined) => {
@@ -52,15 +59,29 @@ import { CSS_CHANGE_EVENT } from '../shared/events.ts';
     wrap(CSSGroupingRule.prototype, name, (r: CSSRule) => r.parentStyleSheet);
   }
 
-  const desc = Object.getOwnPropertyDescriptor(Document.prototype, 'adoptedStyleSheets');
-  if (desc?.set) {
+  for (const proto of [Document.prototype, ShadowRoot.prototype]) {
+    const desc = Object.getOwnPropertyDescriptor(proto, 'adoptedStyleSheets');
+    if (!desc?.set) continue;
     const set = desc.set;
-    Object.defineProperty(Document.prototype, 'adoptedStyleSheets', {
+    Object.defineProperty(proto, 'adoptedStyleSheets', {
       ...desc,
-      set(this: Document, value: CSSStyleSheet[]) {
+      set(this: Document | ShadowRoot, value: CSSStyleSheet[]) {
         set.call(this, value);
-        if (this === document) notify(null);
+        const host = this instanceof ShadowRoot ? this.host : null;
+        if (!host || host.isConnected) notifyTarget(this);
       },
     });
   }
+
+  // Report open shadow roots. Hosts that aren't connected yet are picked up
+  // by the content script when they get inserted.
+  const attachShadow = Element.prototype.attachShadow;
+  Element.prototype.attachShadow = function (this: Element, init: ShadowRootInit) {
+    const root = attachShadow.call(this, init);
+    if (init.mode === 'open' && this.isConnected) {
+      const host = this;
+      queueMicrotask(() => host.dispatchEvent(new CustomEvent(SHADOW_EVENT, { bubbles: true, composed: true })));
+    }
+    return root;
+  };
 })();

@@ -139,11 +139,130 @@ test('every theme keeps text readable on its base (WCAG contrast ≥ 7)', () => 
     });
     return 0.2126 * r + 0.7152 * g + 0.0722 * b;
   };
-  for (const theme of ['graphite', 'dim', 'midnight'] as const) {
-    const p = buildPalette({ ...DEFAULT_SETTINGS, theme });
+  for (const theme of ['graphite', 'dim', 'midnight', 'slate', 'adaptive'] as const) {
+    const p = buildPalette({ ...DEFAULT_SETTINGS, theme }, 1, 30);
     const bg = formatColor(transformOklch(parseColor('#fff')!, 'bg', p));
     const fg = formatColor(transformOklch(parseColor('#000')!, 'text', p));
     const ratio = (lum(fg) + 0.05) / (lum(bg) + 0.05);
     assert.ok(ratio >= 7, `${theme}: ${ratio.toFixed(2)}`);
   }
+});
+
+test('raised surfaces (cards, menus) are a step lighter than the page; colors are left alone', () => {
+  const page = transformOklch(parseColor('#fff')!, 'bg', palette);
+  const card = transformOklch(parseColor('#fff')!, 'raised', palette);
+  near(card.l - page.l, 0.042, 0.005);
+  const orange = transformOklch(parseColor('#ff6a00')!, 'raised', palette);
+  near(orange.l, transformOklch(parseColor('#ff6a00')!, 'bg', palette).l, 0.001);
+});
+
+test('dimming layers behind dialogs stay dark instead of turning into a light haze', () => {
+  const gray = transformOklch(parseColor('rgb(106,106,107)')!, 'scrim', palette);
+  assert.ok(gray.l <= 0.12, `scrim ${gray.l}`);
+  const black = transformOklch(parseColor('rgba(0,0,0,.2)')!, 'shadow', palette);
+  assert.ok(black.l < 0.1);
+  // A frosted white bar stays a (translucent) dark surface.
+  const frosted = transformOklch(parseColor('rgba(255,255,255,.85)')!, 'scrim', palette);
+  near(frosted.l, palette.base, 0.02);
+});
+
+test('drop shadows count as elevation, rings and inset shadows do not', async () => {
+  const { isElevation } = await import('../src/content/mirror.ts');
+  assert.ok(isElevation('0 4px 12px rgba(0, 0, 0, 0.15)'));
+  assert.ok(isElevation('rgba(0, 0, 0, 0.1) 0px 1px 3px 0px, rgba(0, 0, 0, 0.06) 0px 1px 2px 0px'));
+  assert.ok(!isElevation('none'));
+  assert.ok(!isElevation('0 0 0 2px #3b82f6'));
+  assert.ok(!isElevation('inset 0 2px 6px rgba(0,0,0,.2)'));
+  assert.ok(!isElevation('rgb(0 0 0 / 0.5) 0px 0px 0px 1px'));
+});
+
+test('the Adaptive theme tints grays with the site brand hue, or falls back to Graphite', () => {
+  const adaptive = { ...DEFAULT_SETTINGS, theme: 'adaptive' as const };
+  const branded = buildPalette(adaptive, 1, 262);
+  assert.equal(branded.hue, 262);
+  assert.ok(branded.tint > 0.01);
+  const plain = buildPalette(adaptive, 1, null);
+  assert.equal(plain.tint, buildPalette(DEFAULT_SETTINGS).tint);
+  // Other themes ignore the brand color.
+  assert.equal(buildPalette(DEFAULT_SETTINGS, 1, 262).hue, palette.hue);
+});
+
+test('detects class and attribute based dark theme selectors', async () => {
+  const { classThemeKey } = await import('../src/content/mirror.ts');
+  assert.equal(classThemeKey('.dark .card'), 'class:dark');
+  assert.equal(classThemeKey('html.dark body'), 'class:dark');
+  assert.equal(classThemeKey('&:where(.dark, .dark *)'), 'class:dark');
+  assert.equal(classThemeKey('.dark\\:bg-gray-900:is(.dark *)'), 'class:dark');
+  assert.equal(classThemeKey('.dark\\:bg-gray-900'), null);
+  assert.equal(classThemeKey('.btn-dark'), null);
+  assert.equal(classThemeKey("html[data-theme='dark'] .navbar"), 'attr:data-theme=dark');
+  assert.equal(classThemeKey('[data-bs-theme=dark]'), 'attr:data-bs-theme=dark');
+  assert.equal(classThemeKey('[data-md-color-scheme="slate"]'), 'attr:data-md-color-scheme=slate');
+  assert.equal(classThemeKey('.darkness'), null);
+});
+
+test('image classifier sorts artwork, mixed logos and photo cut-outs', async () => {
+  const { classify } = await import('../src/content/images.ts');
+  const img = (pixel: (i: number) => [number, number, number, number]) => {
+    const data = new Uint8ClampedArray(96 * 96 * 4);
+    for (let i = 0; i < 96 * 96; i++) data.set(pixel(i), i * 4);
+    return data;
+  };
+  const kind = (pixel: (i: number) => [number, number, number, number]) => classify(img(pixel)).kind;
+  // Black wordmark: a third of the pixels black, the rest transparent.
+  assert.equal(kind((i) => (i % 3 === 0 ? [0, 0, 0, 255] : [0, 0, 0, 0])), 'invert');
+  // Black text next to a bright brand mark: recolor, keeping the brand color.
+  assert.equal(kind((i) => (i % 3 === 0 ? [0, 0, 0, 255] : i % 3 === 1 ? [40, 200, 255, 255] : [0, 0, 0, 0])), 'recolor');
+  // Bright colorful logo on transparent background stays.
+  assert.equal(kind((i) => (i % 3 === 0 ? [230, 60, 20, 255] : [0, 0, 0, 0])), 'keep');
+  // Opaque photo-like image (no transparency).
+  assert.equal(kind((i) => [i % 255, 80, 40, 255]), 'keep');
+  // White shape on transparent background: a decoration that may need darkening.
+  assert.equal(kind((i) => (i % 3 === 0 ? [246, 247, 247, 255] : [0, 0, 0, 0])), 'light');
+  // Cut-out photo of a dark product: many shades of dark gray.
+  assert.equal(kind((i) => (i % 2 === 0 ? [(i * 7) % 90, (i * 5) % 90, (i * 3) % 90, 255] : [0, 0, 0, 0])), 'tile');
+});
+
+test('SVG recoloring lifts dark ink, keeps brand colors and fills in the default black', async () => {
+  const { recolorSvg, decodeSvgDataUrl, svgSize } = await import('../src/color/svg.ts');
+  const { parseColor } = await import('../src/color/parse.ts');
+  const svg =
+    '<svg xmlns="http://www.w3.org/2000/svg" width="80" height="20"><style>.t{fill:#111}</style>' +
+    '<path class="t" d="M0 0h10v10z"/><path fill="#324fff" d="M0 0h5v5z"/><path style="stroke:#000;fill:#fff" d="M1 1"/></svg>';
+  const out = recolorSvg(svg, palette, { mapLight: false });
+  const colors = [...out.matchAll(/(?:fill|stroke)[:=]"?(#[0-9a-f]{6}|rgb\([^)]*\))/gi)].map((m) => parseColor(m[1])!);
+  // .t text color and the black stroke became light
+  assert.ok(colors[0].l > 0.8, 'class fill lifted');
+  assert.ok(out.includes('fill="#'), 'root default fill added');
+  const brand = parseColor(/fill="(#[0-9a-f]{6})" d="M0 0h5/.exec(out)![1])!;
+  assert.ok(brand.c > 0.15 && Math.abs(brand.h - parseColor('#324fff')!.h) < 15, 'brand blue keeps its hue');
+  assert.ok(out.includes('fill:#fff') || /fill:#f/.test(out), 'white kept without mapLight');
+  assert.ok(!recolorSvg(svg, palette, { mapLight: true }).includes('fill:#fff'), 'white darkened with mapLight');
+  assert.equal(svgSize('<svg viewBox="0 0 528 416">'), 528);
+  assert.equal(decodeSvgDataUrl('data:image/svg+xml,%3Csvg%3E'), '<svg>');
+  assert.equal(decodeSvgDataUrl('data:image/svg+xml;base64,' + btoa('<svg/>')), '<svg/>');
+});
+
+test('inline SVG images inside CSS values are recolored, other URLs untouched', async () => {
+  const { rewriteValue, createContext } = await import('../src/color/value.ts');
+  const ctx = createContext(palette);
+  const css = rewriteValue('url("data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22%3E%3Cpath fill=%22%23222%22/%3E%3C/svg%3E")', 'bg', ctx);
+  const inner = decodeURIComponent(css.slice(css.indexOf(',') + 1, -2));
+  assert.ok(!inner.includes('#222'), 'dark icon color inside a CSS data URL was mapped');
+  assert.equal(rewriteValue('url(foo.png)', 'bg', ctx), 'url(foo.png)');
+});
+
+test('schedule windows, including ones that cross midnight', async () => {
+  const { scheduleState } = await import('../src/shared/settings.ts');
+  const at = (h: number, m = 0) => new Date(2026, 0, 1, h, m);
+  const night = { ...DEFAULT_SETTINGS, schedule: 'time' as const, scheduleFrom: '19:00', scheduleTo: '07:00' };
+  assert.equal(scheduleState(night, at(22)).active, true);
+  assert.equal(scheduleState(night, at(3)).active, true);
+  assert.equal(scheduleState(night, at(12)).active, false);
+  assert.equal(scheduleState(night, at(18, 30)).nextChangeMs, 30 * 60000);
+  const day = { ...night, scheduleFrom: '08:00', scheduleTo: '17:00' };
+  assert.equal(scheduleState(day, at(9)).active, true);
+  assert.equal(scheduleState(day, at(20)).active, false);
+  assert.equal(scheduleState({ ...night, schedule: 'system' }, at(12), true).active, true);
+  assert.equal(scheduleState(DEFAULT_SETTINGS, at(12)).active, true);
 });

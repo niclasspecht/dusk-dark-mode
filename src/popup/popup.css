@@ -135,11 +135,12 @@ body.paused .card:not(.site) {
 
 .themes {
   display: grid;
-  grid-template-columns: repeat(3, 1fr);
-  gap: 6px;
+  grid-template-columns: repeat(5, 1fr);
+  gap: 4px;
 }
 
 .themes button {
+  font-size: 11.5px;
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -162,6 +163,10 @@ body.paused .card:not(.site) {
   border: 1px solid var(--line);
   position: relative;
   overflow: hidden;
+}
+
+.swatch.adaptive {
+  background: linear-gradient(135deg, oklch(0.3 0.035 30), oklch(0.29 0.035 150) 50%, oklch(0.29 0.04 265)) !important;
 }
 
 .swatch::before,
@@ -284,4 +289,17 @@ kbd {
   border: 1px solid var(--line);
   border-radius: 4px;
   background: var(--surface);
+}
+
+.link {
+  font: inherit;
+  color: var(--text);
+  background: none;
+  border: 0;
+  padding: 0;
+  cursor: pointer;
+}
+
+.link:hover {
+  color: var(--accent);
 }
