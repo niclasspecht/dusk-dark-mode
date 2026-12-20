@@ -24,6 +24,8 @@ export interface Settings {
   scheduleTo: string;
   /** Show dark logos and formulas on transparent backgrounds inverted. */
   fixImages: boolean;
+  /** Switch on a site's own dark mode toggle when it has one. */
+  siteToggles: boolean;
 }
 
 export const DEFAULT_SETTINGS: Settings = {
@@ -38,6 +40,7 @@ export const DEFAULT_SETTINGS: Settings = {
   scheduleFrom: '19:00',
   scheduleTo: '07:00',
   fixImages: true,
+  siteToggles: true,
 };
 
 export interface ThemeDef {

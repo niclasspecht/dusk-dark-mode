@@ -18,6 +18,10 @@ import { ICON_CSS, IconFixer } from './icons.ts';
 import { imageCss, ImageFixer } from './images.ts';
 import { INLINE_ATTRIBUTES, InlineStyler } from './inline.ts';
 import { RootSwitch } from './root-switch.ts';
+import { brightBars } from './detect.ts';
+import { PATCH_ATTR } from './contrast.ts';
+import { parseColor } from '../color/parse.ts';
+import { findDarkOption, findToggle, selectorFor } from './toggle.ts';
 import { Scope, SheetRegistry, stats } from './sheets.ts';
 
 /**
@@ -40,6 +44,8 @@ interface Decision {
   s?: string;
   /** Brand hue (Adaptive theme). */
   h?: number;
+  /** The site's own dark mode toggle that worked (a selector), or '' if the one found didn't work. */
+  t?: string;
 }
 
 /** Minimum amount of dark-mode CSS before trying the page's own dark theme. */
@@ -48,6 +54,8 @@ const NATIVE_MIN_WEIGHT = 8;
 const SWITCH_MIN_SELECTORS = 10;
 /** With its own dark theme on, at most this share of the page may still be bright. */
 const NATIVE_MAX_LIGHT = 0.3;
+/** Sample points a native theme trial needs before its verdict counts. */
+const NATIVE_MIN_POINTS = 6;
 /** How often the page may undo our theme switch before we stop using it. */
 const MAX_SWITCH_FIGHTS = 3;
 
@@ -281,15 +289,76 @@ function refreshPalette(): void {
   observer.takeRecords();
 }
 
+// --- First visit -------------------------------------------------------------------
+// Until the first analysis, the page background is painted in the theme's
+// base color: the blank page while loading is dark instead of white. Taken
+// off before the analysis looks at the page.
+
+let firstVisit = false;
+const provisional = new CSSStyleSheet();
+registry.own(provisional);
+
+function showProvisional(): void {
+  const p = ctx.palette;
+  provisional.replaceSync(`html{background-color:${formatColor({ l: p.base, c: p.tint, h: p.hue, a: 1 })}!important}`);
+  document.adoptedStyleSheets = [...document.adoptedStyleSheets, provisional];
+}
+
+function dropProvisional(): void {
+  if (!document.adoptedStyleSheets.includes(provisional)) return;
+  document.adoptedStyleSheets = document.adoptedStyleSheets.filter((s) => s !== provisional);
+}
+
+// --- Leftovers in a site's own dark theme -----------------------------------------
+// Some dark themes forget a bar or two (MediaMarkt keeps a white strip
+// under its header). Those get the page's own dark background.
+
+const patches = new CSSStyleSheet();
+registry.own(patches);
+
+function patchLeftovers(): void {
+  clearPatches();
+  if (mode !== 'native') return;
+  const bars = brightBars();
+  if (__DEBUG__) document.documentElement.dataset.duskPatch = String(bars.length);
+  if (!bars.length) return;
+  let bg = '';
+  for (const el of [document.body, document.documentElement]) {
+    const c = el && parseColor(getComputedStyle(el).backgroundColor);
+    if (c && c.a >= 0.9 && c.l < 0.4) {
+      bg = getComputedStyle(el).backgroundColor;
+      break;
+    }
+  }
+  if (!bg) {
+    // The site paints its dark background on inner containers: use Dusk's base color.
+    const p = ctx.palette;
+    bg = formatColor({ l: p.base, c: p.tint, h: p.hue, a: 1 });
+  }
+  patches.replaceSync(`[${PATCH_ATTR}]{background-color:${bg}!important}`);
+  if (!document.adoptedStyleSheets.includes(patches)) document.adoptedStyleSheets = [...document.adoptedStyleSheets, patches];
+  for (const el of bars) {
+    el.setAttribute(PATCH_ATTR, '');
+    contrast.rescan(el);
+  }
+}
+
+function clearPatches(): void {
+  for (const el of document.querySelectorAll(`[${PATCH_ATTR}]`)) el.removeAttribute(PATCH_ATTR);
+}
+
 function setState(next: ActiveMode, why: StatusReason, measuredAnchor: number, switchKey: string | null = null): void {
   reason = why;
   if (__DEBUG__) document.documentElement.dataset.duskMode = `${next}/${why}`;
   if (next !== mode || (next === 'native' && switchKey !== rootSwitch.key)) apply(next, switchKey);
+  if (next === 'native') patchLeftovers();
+  else clearPatches();
   // Only remember what the page analysis found, not temporary states like "paused".
   if (!isTop || !cacheKey || why === 'disabled' || why === 'site-off' || why === 'scheduled') return;
   const decision: Decision = { m: next, p: Math.round(measuredAnchor * 1000) / 1000, r: why };
   if (switchKey) decision.s = switchKey;
   if (brand !== null) decision.h = Math.round(brand);
+  if (saved?.t !== undefined) decision.t = saved.t;
   if (
     !saved ||
     saved.m !== decision.m ||
@@ -367,11 +436,13 @@ function withoutDusk<T>(fn: () => T): T {
 function withoutDuskStyles<T>(fn: () => T): T {
   const restoreSwitch = rootSwitch.suspend();
   base.disabled = true;
+  patches.disabled = true;
   for (const scope of scopes()) scope.setDisabled(true);
   try {
     return fn();
   } finally {
     base.disabled = false;
+    patches.disabled = false;
     for (const scope of scopes()) scope.setDisabled(false);
     restoreSwitch();
     themeObserver.takeRecords();
@@ -411,7 +482,8 @@ function tryNative(sample: Sample): string | null | undefined {
         log.push({ candidate, light: trial.lightRatio, themes: docScope.classThemes(), weight });
         document.documentElement.dataset.duskTrials = JSON.stringify(log);
       }
-      if (trial.lightRatio <= NATIVE_MAX_LIGHT) {
+      // Too few judged points (a page made of images) can't prove anything.
+      if (trial.lightRatio <= NATIVE_MAX_LIGHT && trial.points >= NATIVE_MIN_POINTS) {
         theme = candidate;
         break;
       }
@@ -463,14 +535,19 @@ function allowedNow(): StatusReason | null {
   return sch.active ? null : 'scheduled';
 }
 
+let evaluated = false;
+
 function evaluateNow(): void {
   if (!ready) return;
+  evaluated = true;
+  dropProvisional();
   const siteMode = siteModeFor(settings, host);
   const blocked = allowedNow();
   if (blocked) return setState('off', blocked, anchor);
   if (siteMode === 'off') return setState('off', 'site-off', anchor);
   if (!document.body) return;
 
+  if (toggling) return; // a site toggle is being tried; it re-evaluates when done
   const sample = sampleOriginal();
   if (__DEBUG__) {
     const log = JSON.parse(document.documentElement.dataset.duskSamples ?? '[]');
@@ -481,7 +558,8 @@ function evaluateNow(): void {
   // Mostly bare page background: the app may still be rendering, look again later.
   unsettled = sample.canvasShare > 0.7;
   if (siteMode === 'auto' && !isBright(sample)) {
-    setState('off', 'dark', sample.anchor);
+    // Dark because Dusk switched on the site's own toggle (now or on an earlier visit)?
+    setState('off', saved?.t ? 'native' : 'dark', sample.anchor);
     matchParentScheme(sample.canvas === null);
     return;
   }
@@ -495,7 +573,65 @@ function evaluateNow(): void {
   docScope.sync();
   const theme = tryNative(sample);
   if (theme !== undefined) setState('native', siteMode === 'on' ? 'site-on' : 'native', sample.anchor, theme);
-  else setState('transform', siteMode === 'on' ? 'site-on' : 'bright', sample.anchor);
+  else {
+    setState('transform', siteMode === 'on' ? 'site-on' : 'bright', sample.anchor);
+    if (siteMode === 'auto') void trySiteToggle();
+  }
+}
+
+// --- The site's own dark mode toggle ----------------------------------------------
+// Some sites build their dark theme in JavaScript only, so no stylesheet
+// reveals it. If such a site has a dark mode button, click it once (Dusk's
+// own theme stays on meanwhile, so nothing flashes), check that the page
+// really turned dark, and click it back if not. Sites usually remember the
+// choice themselves; Dusk remembers which control worked.
+
+let toggling = false;
+let toggleTried = false;
+
+// Timers, not animation frames: those never fire in a background tab.
+const nextFrames = () => new Promise<void>((r) => setTimeout(r, 400));
+
+function rememberToggle(t: string): void {
+  if (!cacheKey || !saved) return;
+  saved = { ...saved, t };
+  chrome.storage.local.set({ [cacheKey]: saved }).catch(() => {});
+}
+
+async function trySiteToggle(): Promise<void> {
+  if (!isTop || toggling || toggleTried || !settings.siteToggles || !cacheKey) return;
+  if (saved?.t === '') return; // a toggle was tried on an earlier visit and didn't make the page dark
+  toggleTried = true;
+  const known = saved?.t;
+  const el = (known ? document.querySelector<HTMLElement>(known) : null) ?? findToggle();
+  // Nothing found: look again next time (cheap), the toggle may only exist on some pages.
+  if (!el) return;
+  toggling = true;
+  const isDark = () => sampleOriginal().lightRatio <= NATIVE_MAX_LIGHT;
+  let worked = false;
+  try {
+    el.click();
+    await nextFrames();
+    worked = isDark();
+    if (!worked) {
+      // A theme menu opened: pick its dark option.
+      const option = findDarkOption(el);
+      if (option) {
+        option.click();
+        await nextFrames();
+        worked = isDark();
+      } else {
+        el.click(); // not a dark mode switch after all: put it back
+      }
+    }
+  } catch {
+    /* the page threw in its click handler */
+  } finally {
+    toggling = false;
+  }
+  if (__DEBUG__) document.documentElement.dataset.duskToggle = `${selectorFor(el)} → ${worked}`;
+  rememberToggle(worked ? selectorFor(el) : '');
+  evaluate();
 }
 
 // --- Observing the page ---------------------------------------------------------
@@ -519,6 +655,11 @@ const observer = new MutationObserver((records) => {
       if (r.target instanceof HTMLStyleElement) changed.add(scopeOf(r.target));
       for (const n of r.addedNodes) {
         if (!(n instanceof Element)) continue;
+        if (n instanceof HTMLLinkElement && (transform || firstVisit)) registry.prefetch(n);
+        if (n === document.body && mode === 'native') {
+          rootSwitch.retarget();
+          watchThemeSwitches();
+        }
         if (isStyleNode(n) || n.querySelector('style,link[rel~="stylesheet" i]')) changed.add(scopeOf(n));
         if (active) findShadows(n);
         if (transform) {
@@ -659,9 +800,45 @@ chrome.storage.onChanged.addListener((changes, area) => {
 
 // --- Start ----------------------------------------------------------------------
 
+// Reading the settings takes a few milliseconds, and fast pages paint
+// their first frame in that time: on a site Dusk darkens, that frame would
+// be white. Hold the page (dark canvas, content not yet shown) until the
+// settings are in; never longer than HOLD_MAX_MS.
+const HOLD_MAX_MS = 300;
+const scriptStart = performance.now();
+const hold = new CSSStyleSheet();
+registry.own(hold);
+if (isTop) {
+  const p = buildPalette(DEFAULT_SETTINGS, 1, null);
+  hold.replaceSync(
+    `html{background-color:${formatColor({ l: p.base, c: p.tint, h: p.hue, a: 1 })}!important}body{opacity:0!important}`,
+  );
+  document.adoptedStyleSheets = [...document.adoptedStyleSheets, hold];
+  setTimeout(releaseHold, HOLD_MAX_MS);
+}
+
+/** Stylesheet links that arrived before the settings did. */
+function prefetchLinks(): void {
+  document.querySelectorAll<HTMLLinkElement>('link[rel~="stylesheet" i]').forEach((l) => registry.prefetch(l));
+}
+
+function releaseHold(): void {
+  if (!document.adoptedStyleSheets.includes(hold)) return;
+  document.adoptedStyleSheets = document.adoptedStyleSheets.filter((s) => s !== hold);
+}
+
 async function init(): Promise<void> {
   const keys = cacheKey ? ['settings', cacheKey] : ['settings'];
-  const data = await chrome.storage.local.get(keys);
+  let data: Record<string, unknown> = {};
+  try {
+    data = await chrome.storage.local.get(keys);
+  } catch {
+    /* extension context gone (reloaded): run with defaults */
+  } finally {
+    // Released below in the same task as the first apply(), so no frame shows the page in between.
+    queueMicrotask(releaseHold);
+    if (__DEBUG__) document.documentElement.dataset.duskInit = `${Math.round(scriptStart)}→${Math.round(performance.now())}`;
+  }
   settings = { ...DEFAULT_SETTINGS, ...(data.settings as Partial<Settings> | undefined) };
   saved = cacheKey ? (data[cacheKey] as Decision | undefined) : undefined;
   if (saved?.p) anchor = saved.p;
@@ -680,6 +857,21 @@ async function init(): Promise<void> {
     // Seen this site before and it needed darkening: apply before first paint.
     reason = saved.r;
     apply(saved.m, saved.s ?? null);
+    if (saved.m === 'transform') prefetchLinks();
+  } else if (!saved && isTop) {
+    // First visit: paint the empty page dark instead of white while it
+    // loads, and decide at the very first frame instead of waiting for
+    // DOMContentLoaded (most pages start painting long before that).
+    firstVisit = true;
+    showProvisional();
+    // Deferred scripts run after readyState turns "interactive" but before
+    // DOMContentLoaded, and the page already paints meanwhile.
+    const early = () => {
+      if (!document.body) return requestAnimationFrame(early);
+      if (!evaluated) evaluate();
+    };
+    requestAnimationFrame(early);
+    prefetchLinks();
   }
 
   const onReady = () => {

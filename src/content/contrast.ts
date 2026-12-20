@@ -20,10 +20,16 @@ import type { Palette } from '../color/transform.ts';
  */
 
 export const INK_ATTR = 'data-dusk-ink';
+/** Bright leftovers in a site's own dark theme that Dusk darkened (see index.ts). */
+export const PATCH_ATTR = 'data-dusk-patch';
 
 /** Debug counters (read by the debug build only). */
 export const contrastStats = { contrastMs: 0, checks: 0 };
 export const BUTTON_ATTR = 'data-dusk-btn';
+/** Inline custom property with the lifted color of a dark colored button. */
+const LIFT_VAR = '--dk-btn';
+/** Dark colored buttons (navy, bordeaux) are lifted to this lightness, keeping their hue. */
+const LIFT_L = 0.52;
 
 /** WCAG relative luminance. */
 export function luminance(c: Oklch): number {
@@ -72,8 +78,15 @@ export function contrastCss(p: Palette): string {
   return (
     `[${INK_ATTR}=light]{color:${formatColor(k.light)}!important}` +
     `[${INK_ATTR}=dark]{color:${formatColor(k.dark)}!important}` +
-    `[${BUTTON_ATTR}]{background-color:${formatColor(k.button)}!important;border-color:${formatColor(k.buttonBorder)}!important;color:${formatColor(k.dark)}!important}`
+    `[${BUTTON_ATTR}=""]{background-color:${formatColor(k.button)}!important;border-color:${formatColor(k.buttonBorder)}!important;color:${formatColor(k.dark)}!important}` +
+    `[${BUTTON_ATTR}=lift]{background-color:var(${LIFT_VAR})!important;border-color:var(${LIFT_VAR})!important}`
   );
+}
+
+function unmark(el: Element): void {
+  el.removeAttribute(INK_ATTR);
+  if (el.getAttribute(BUTTON_ATTR) === 'lift') (el as HTMLElement).style?.removeProperty(LIFT_VAR);
+  el.removeAttribute(BUTTON_ATTR);
 }
 
 /** What a piece of text is painted on. */
@@ -186,10 +199,7 @@ export class ContrastFixer {
     this.surfaces = new WeakMap();
     this.done = new WeakSet();
     for (const root of roots) {
-      root.querySelectorAll(`[${INK_ATTR}],[${BUTTON_ATTR}]`).forEach((el) => {
-        el.removeAttribute(INK_ATTR);
-        el.removeAttribute(BUTTON_ATTR);
-      });
+      root.querySelectorAll(`[${INK_ATTR}],[${BUTTON_ATTR}]`).forEach(unmark);
       this.scan(root);
     }
   }
@@ -200,10 +210,7 @@ export class ContrastFixer {
     this.surfaces = new WeakMap();
     this.done = new WeakSet();
     for (const root of roots) {
-      root.querySelectorAll(`[${INK_ATTR}],[${BUTTON_ATTR}]`).forEach((el) => {
-        el.removeAttribute(INK_ATTR);
-        el.removeAttribute(BUTTON_ATTR);
-      });
+      root.querySelectorAll(`[${INK_ATTR}],[${BUTTON_ATTR}]`).forEach(unmark);
     }
   }
 
@@ -260,7 +267,8 @@ export class ContrastFixer {
   private overImage(el: Element, surfaceEl: Element): boolean {
     let rect: DOMRect | null = null;
     let cur = flatParent(el);
-    for (let depth = 0; cur && cur !== surfaceEl && depth < 8; depth++, cur = flatParent(cur)) {
+    // Up to and including the surface: a hero video often sits right inside the tile behind the text.
+    for (let depth = 0; cur && depth < 8; depth++, cur = cur === surfaceEl ? null : flatParent(cur)) {
       let imgs = this.images.get(cur);
       if (!imgs) {
         imgs = [];
@@ -333,11 +341,19 @@ export class ContrastFixer {
     if (!c || c.a < OPAQUE || parseFloat(cs.opacity) < OPAQUE) return undefined;
     const p = this.getPalette();
     let color = c;
-    if (this.buttons && this.isDarkButton(el, cs, c, p) && this.standsOut(el, c)) {
-      el.setAttribute(BUTTON_ATTR, '');
-      color = inks(p).button;
+    if (this.buttons && this.isButtonLike(el, cs)) {
+      if (this.isDarkButton(c, p) && this.standsOut(el, c)) {
+        el.setAttribute(BUTTON_ATTR, '');
+        color = inks(p).button;
+      } else if (this.isDarkColored(c) && this.blendsIn(el, c)) {
+        // A navy or bordeaux button: too close to the dark page. Lift it, keeping its hue.
+        color = { l: LIFT_L, c: Math.max(c.c, 0.08), h: c.h, a: 1 };
+        (el as HTMLElement).style?.setProperty(LIFT_VAR, formatColor(color));
+        el.setAttribute(BUTTON_ATTR, 'lift');
+      }
     }
-    const plain = Math.abs(color.l - p.base) < 0.07 && color.c < 0.04;
+    // A bar Dusk darkened inside a site's own dark theme: its text was never mapped, check it.
+    const plain = Math.abs(color.l - p.base) < 0.07 && color.c < 0.04 && !el.hasAttribute(PATCH_ATTR);
     return { el, color, plain };
   }
 
@@ -353,8 +369,23 @@ export class ContrastFixer {
    * dark (often black) button on the light page. Native dark themes show
    * those as light buttons.
    */
-  private isDarkButton(el: Element, cs: CSSStyleDeclaration, c: Oklch, p: Palette): boolean {
-    if (c.c >= 0.04 || c.l > p.base - 0.02) return false;
+  private isDarkButton(c: Oklch, p: Palette): boolean {
+    return c.c < 0.04 && c.l <= p.base - 0.02;
+  }
+
+  private isDarkColored(c: Oklch): boolean {
+    return c.c >= 0.05 && c.l < LIFT_L - 0.08;
+  }
+
+  /** Hardly lighter or darker than what it sits on. */
+  private blendsIn(el: Element, c: Oklch): boolean {
+    const parent = flatParent(el);
+    const behind = parent ? this.surfaceOf(parent) : null;
+    return !!behind && Math.abs(behind.color.l - c.l) < 0.15;
+  }
+
+  /** A small clickable box. */
+  private isButtonLike(el: Element, cs: CSSStyleDeclaration): boolean {
     const clickable = BUTTON_TAGS.has(el.tagName) || el.getAttribute('role') === 'button' || cs.cursor === 'pointer';
     if (!clickable) return false;
     const r = el.getBoundingClientRect();

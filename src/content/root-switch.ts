@@ -2,15 +2,19 @@
  * Turns on a site's own dark theme when it is switched by a class or
  * attribute on the root element (Tailwind `class="dark"`, Docusaurus
  * `data-theme="dark"`, Bootstrap `data-bs-theme="dark"` …). Keys come from
- * classThemeKey() in mirror.ts: `class:dark`, `attr:data-theme=dark`.
+ * classThemeKey() in mirror.ts: `class:dark`, `class:dark-mode@body`,
+ * `attr:data-theme=dark`.
  */
 export class RootSwitch {
   key: string | null = null;
   private target: Element | null = null;
   private undo: (() => void) | null = null;
 
-  private parse(key: string): { kind: 'class' | 'attr'; name: string; value: string } {
-    if (key.startsWith('class:')) return { kind: 'class', name: key.slice(6), value: '' };
+  private parse(key: string): { kind: 'class' | 'attr'; name: string; value: string; body?: boolean } {
+    if (key.startsWith('class:')) {
+      const [name, at] = key.slice(6).split('@');
+      return { kind: 'class', name, value: '', body: at === 'body' };
+    }
     const [name, value] = key.slice(5).split('=');
     return { kind: 'attr', name, value };
   }
@@ -20,8 +24,8 @@ export class RootSwitch {
     if (key === this.key && this.intact()) return true;
     this.remove();
     if (!key) return true;
-    const { kind, name, value } = this.parse(key);
-    const root = document.documentElement;
+    const { kind, name, value, body } = this.parse(key);
+    const root = body ? document.body : document.documentElement;
     if (!root) return false;
     if (kind === 'class') {
       const had = root.classList.contains(name);
@@ -43,6 +47,20 @@ export class RootSwitch {
     }
     this.key = key;
     return true;
+  }
+
+  /**
+   * The switch went on <html> before <body> existed. If the page keeps the
+   * attribute on <body> (with a light value), move it there: the closer
+   * element would otherwise keep the light theme.
+   */
+  retarget(): void {
+    const key = this.key;
+    if (!key || this.target !== document.documentElement) return;
+    const { kind, name } = this.parse(key);
+    if (kind !== 'attr' || !document.body?.hasAttribute(name)) return;
+    this.remove();
+    this.apply(key);
   }
 
   /** Is the switch still in place, or did the page remove it? */

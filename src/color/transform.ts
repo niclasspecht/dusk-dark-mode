@@ -89,7 +89,9 @@ function mapBg(c: Oklch, p: Palette): Oklch {
   // Vivid fills (buttons, badges, banners) keep their punch; only the very
   // brightest (signal yellow) come down a little. Text on them is fixed up
   // per element where needed (content/contrast.ts).
-  const vividL = c.l <= 0.8 ? c.l : 0.8 - (c.l - 0.8) * 0.3;
+  // Strongly saturated ones (a yellow buy button) may stay brighter: they read as color, not as glare.
+  const cap = c.c >= 0.14 ? 0.85 : 0.8;
+  const vividL = c.l <= cap ? c.l : cap - (c.l - cap) * 0.3;
   const l = lerp(bgLightness(c.l, p), vividL, v);
   return { l, ...chromaFor(c, p, 0.06, v), a: c.a };
 }

@@ -210,7 +210,8 @@ export interface SheetMirror {
   imageIcons: string[];
 }
 
-const CLASS_THEME = /\.(dark|dark-mode|dark-theme|theme-dark|night-mode)(?![\w\\-])/;
+const CLASS_THEME =
+  /\.(dark|dark-mode|dark-theme|theme-dark|night-mode|[\w-]*(?:theme|mode|scheme|color)[\w-]*[-_](?:dark|night))(?![\w\\-])/;
 const ATTR_THEME = /\[((?:data-)?[\w-]*(?:theme|mode|scheme)[\w-]*)\s*=\s*["']?(dark|slate|night)["']?\s*\]/;
 
 /** Which root class/attribute switch a selector depends on, if any. */
@@ -219,7 +220,20 @@ export function classThemeKey(selector: string): string | null {
   const attr = ATTR_THEME.exec(selector);
   if (attr) return `attr:${attr[1]}=${attr[2]}`;
   const cls = CLASS_THEME.exec(selector);
-  return cls ? `class:${cls[1]}` : null;
+  if (!cls) return null;
+  // `body.dark-mode …`: the class lives on <body>, not on <html>.
+  return /\bbody(?:\.[\w-]+)*$/.test(selector.slice(0, cls.index)) ? `class:${cls[1]}@body` : `class:${cls[1]}`;
+}
+
+/**
+ * How much a theme rule counts. Many sites switch themes by redefining
+ * their color tokens in a single rule (`html.theme-dark{--text: #fff; ...}`):
+ * every few custom properties count like a selector of their own.
+ */
+function themeWeight(style: CSSStyleDeclaration): number {
+  let vars = 0;
+  for (let i = 0; i < style.length; i++) if (style[i].startsWith('--')) vars++;
+  return 1 + Math.floor(vars / 4);
 }
 
 const DARK_QUERY = /\(\s*prefers-color-scheme\s*:\s*dark\s*\)/gi;
@@ -261,7 +275,7 @@ function walk(rules: CSSRuleList, state: WalkState, wrappers: string[]): string 
     const rule = rules[i];
     if (rule instanceof CSSStyleRule) {
       const themeKey = classThemeKey(rule.selectorText);
-      if (themeKey) state.classThemes[themeKey] = (state.classThemes[themeKey] ?? 0) + 1;
+      if (themeKey) state.classThemes[themeKey] = (state.classThemes[themeKey] ?? 0) + themeWeight(rule.style);
       if (state.nativeOnly) {
         if (rule.cssRules?.length) walk(rule.cssRules, state, [...wrappers, rule.selectorText]);
         continue;

@@ -140,6 +140,23 @@ export class SheetRegistry {
     return out;
   }
 
+  /**
+   * Start fetching a cross-origin stylesheet as soon as its <link> appears,
+   * in parallel with the page's own download, so the dark mirror is ready
+   * when the sheet applies instead of a moment later (a white flash).
+   */
+  prefetch(link: HTMLLinkElement): void {
+    if (link.crossOrigin !== null || !/\bstylesheet\b/i.test(link.rel)) return; // CORS sheets are readable
+    const href = link.href;
+    if (!href || this.fetched.has(href)) return;
+    try {
+      if (new URL(href).origin === location.origin) return;
+    } catch {
+      return;
+    }
+    this.fetch(href);
+  }
+
   private fetch(href: string): void {
     this.fetched.set(href, 'pending');
     const load = async (url: string, depth: number): Promise<CSSStyleSheet[]> => {

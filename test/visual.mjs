@@ -28,7 +28,7 @@ const server = createServer((req, res) => {
 }).listen(0);
 const base = `http://localhost:${server.address().port}`;
 const pages = [
-  ...['bright', 'dark', 'native', 'dynamic', 'components', 'class-theme'].map((n) => ({ name: n, url: `${base}/${n}.html` })),
+  ...['bright', 'dark', 'native', 'dynamic', 'components', 'class-theme', 'toggle'].map((n) => ({ name: n, url: `${base}/${n}.html` })),
   ...live.map((url) => ({ name: new URL(url).hostname.replace(/^www\./, ''), url })),
 ];
 
@@ -60,6 +60,7 @@ async function run(withExtension) {
       bodyBg: getComputedStyle(document.body).backgroundColor,
       scheme: getComputedStyle(document.documentElement).colorScheme,
       perf: document.documentElement.dataset.duskPerf,
+      toggle: document.documentElement.dataset.duskToggle,
     }));
     if (worker) {
       info.status = await worker.evaluate(async (u) => {
@@ -74,7 +75,7 @@ async function run(withExtension) {
     }
     const file = join(out, `${name}${withExtension ? '' : '.before'}.png`);
     await page.screenshot({ path: file });
-    console.log(`${withExtension ? 'with   ' : 'without'} ${name.padEnd(22)} adopted=${info.adopted} html=${info.htmlBg} body=${info.bodyBg} scheme=${info.scheme} ${info.status ?? ''}${info.perf ? ' perf=' + info.perf : ''}${errors.length ? ' errors=' + errors.join(' | ') : ''}`);
+    console.log(`${withExtension ? 'with   ' : 'without'} ${name.padEnd(22)} adopted=${info.adopted} html=${info.htmlBg} body=${info.bodyBg} scheme=${info.scheme} ${info.status ?? ''}${info.perf ? ' perf=' + info.perf : ''}${info.toggle ? ' toggle=' + info.toggle : ''}${errors.length ? ' errors=' + errors.join(' | ') : ''}`);
     await page.close();
   }
   await browser.close();

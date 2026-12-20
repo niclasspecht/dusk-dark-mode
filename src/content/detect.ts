@@ -243,3 +243,33 @@ export function documentBrightShare(originalBackground?: (el: Element) => string
   visit(body, canvasLightness(), 0);
   return total ? bright / total : 0;
 }
+
+/**
+ * Wide bright bars left over in a site's own dark theme (a white strip
+ * under the header that the site forgot to theme). Only full-width-ish,
+ * low surfaces count: big bright areas would have failed the dark check.
+ */
+export function brightBars(): HTMLElement[] {
+  const found = new Set<HTMLElement>();
+  const w = innerWidth;
+  const h = innerHeight;
+  // Rows 20 px apart: thin bars must not slip between them.
+  const rows = Math.ceil(h / 20);
+  for (let row = 0; row < rows; row++) {
+    const y = ((row + 0.5) / rows) * h;
+    for (const x of [w * 0.25, w * 0.5, w * 0.75]) {
+      let el = document.elementFromPoint(x, y);
+      for (let depth = 0; el && depth < 6; depth++, el = el.parentElement) {
+        if (MEDIA_TAGS.has(el.tagName) || el === document.body || el === document.documentElement) break;
+        const c = parseColor(getComputedStyle(el).backgroundColor);
+        if (!c || c.a < OPAQUE) continue;
+        if (c.l >= 0.88 && c.c < 0.05 && el instanceof HTMLElement) {
+          const r = el.getBoundingClientRect();
+          if (r.width >= w * 0.5 && r.height <= h * 0.2) found.add(el);
+        }
+        break;
+      }
+    }
+  }
+  return [...found];
+}

@@ -293,3 +293,46 @@ test('Tailwind 3 colors with a variable alpha are mapped, the alpha kept', () =>
   const text = rewriteValue('rgba(17, 24, 39, var(--tw-text-opacity))', 'text', ctx());
   assert.ok(L(text.replace(/\/.*\)$/, ')')) > 0.85, text);
 });
+
+test('vivid color tokens that stay as fills still get a light text copy', () => {
+  const decls = mirrorCustomProperty('--tongue-100', '#015999', ctx());
+  assert.ok(decls, 'token must be mirrored');
+  const text = decls!.find(([n]) => n === '--dk-t-tongue-100')![1];
+  assert.ok(L(text) >= 0.75, text);
+});
+
+test('badge logos with white lettering on a plate are kept as they are', async () => {
+  const { classify } = await import('../src/color/pixels.ts');
+  const w = 96;
+  const h = 32;
+  const data = new Uint8ClampedArray(w * h * 4);
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const i = (y * w + x) * 4;
+      if (x < 4 || x > 91 || y < 3 || y > 28) continue; // transparent margin
+      const plate: [number, number, number] = x < 48 ? [223, 0, 0] : [0, 0, 0];
+      // white letters: thin vertical strokes inside the plate
+      const letter = y > 9 && y < 22 && x % 6 < 2;
+      data.set(letter ? [255, 255, 255, 255] : [...plate, 255], i);
+    }
+  }
+  assert.equal(classify(data, w).kind, 'keep');
+  // The same black plate without letters is plain dark artwork: recolor/invert.
+  const plain = data.map((v, i) => (i % 4 === 3 ? v : v === 255 ? 0 : v));
+  assert.notEqual(classify(plain, w).kind, 'keep');
+});
+
+test('body theme classes are switched on <body>', async () => {
+  const { classThemeKey } = await import('../src/content/mirror.ts');
+  assert.equal(classThemeKey('body.dark-mode .header'), 'class:dark-mode@body');
+  assert.equal(classThemeKey('html.theme-dark'), 'class:theme-dark');
+  assert.equal(classThemeKey('.dark .card'), 'class:dark');
+});
+
+test('prefixed theme classes count as switches', async () => {
+  const { classThemeKey } = await import('../src/content/mirror.ts');
+  assert.equal(classThemeKey('html.skin-theme-clientpref-night .vector-header'), 'class:skin-theme-clientpref-night');
+  assert.equal(classThemeKey('.color-scheme-dark a'), 'class:color-scheme-dark');
+  assert.equal(classThemeKey('.darkened'), null);
+  assert.equal(classThemeKey('.btn-dark'), null);
+});

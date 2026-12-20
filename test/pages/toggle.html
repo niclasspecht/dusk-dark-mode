@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>JS-only theme toggle</title>
+  <style>
+    body { margin: 0; font: 16px/1.5 system-ui, sans-serif; }
+    header { display: flex; justify-content: space-between; align-items: center; padding: 12px 24px; border-bottom: 1px solid #ddd; }
+    main { max-width: 720px; margin: 24px auto; padding: 0 24px; }
+    .card { padding: 16px; border-radius: 8px; margin: 12px 0; }
+    button { font: inherit; padding: 6px 12px; border-radius: 6px; border: 1px solid #ccc; background: #f4f4f4; cursor: pointer; }
+  </style>
+</head>
+<body>
+  <header>
+    <b>Toggle Test</b>
+    <button id="theme" aria-label="Toggle dark mode" aria-pressed="false">🌙</button>
+  </header>
+  <main>
+    <h1>A site whose dark theme lives in JavaScript</h1>
+    <p>The colors are set by script, so no stylesheet reveals the dark theme. Dusk should find the toggle, use it, and remember it.</p>
+    <div class="card">A card with its own background.</div>
+    <div class="card">Another card.</div>
+    <p>Clicked: <span id="clicks">0</span></p>
+  </main>
+  <script>
+    const themes = {
+      light: { bg: '#ffffff', fg: '#1d1d1f', card: '#f3f4f6', line: '#dddddd' },
+      dark: { bg: '#15181d', fg: '#e8eaed', card: '#20242b', line: '#333944' },
+    };
+    let current = localStorage.getItem('toggle-test-theme') || 'light';
+    function paint() {
+      const t = themes[current];
+      document.body.style.background = t.bg;
+      document.body.style.color = t.fg;
+      document.querySelector('header').style.borderColor = t.line;
+      for (const c of document.querySelectorAll('.card')) c.style.background = t.card;
+      document.getElementById('theme').setAttribute('aria-pressed', String(current === 'dark'));
+    }
+    document.getElementById('theme').addEventListener('click', () => {
+      current = current === 'dark' ? 'light' : 'dark';
+      localStorage.setItem('toggle-test-theme', current);
+      document.getElementById('clicks').textContent = Number(document.getElementById('clicks').textContent) + 1;
+      paint();
+    });
+    paint();
+  </script>
+</body>
+</html>

@@ -22,6 +22,7 @@ function render() {
   document.body.classList.toggle('paused', !settings.enabled);
   $<HTMLInputElement>('enabled').checked = settings.enabled;
   $<HTMLInputElement>('fixImages').checked = settings.fixImages;
+  $<HTMLInputElement>('siteToggles').checked = settings.siteToggles;
   markChecked($('themes'), 'theme', settings.theme);
   for (const key of SLIDERS) {
     $<HTMLInputElement>(key).value = String(settings[key]);
@@ -100,6 +101,9 @@ async function main() {
   );
   $<HTMLInputElement>('fixImages').addEventListener('change', (e) =>
     update({ fixImages: (e.target as HTMLInputElement).checked }),
+  );
+  $<HTMLInputElement>('siteToggles').addEventListener('change', (e) =>
+    update({ siteToggles: (e.target as HTMLInputElement).checked }),
   );
   for (const key of SLIDERS) {
     const input = $<HTMLInputElement>(key);

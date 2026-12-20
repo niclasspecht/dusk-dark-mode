@@ -199,7 +199,8 @@ export class ImageFixer {
       if (!svg) return null;
       // Measure the original rendering (also proves the page allows data: images).
       const original = await decode(svgDataUrl(svg));
-      const m = classify(this.pixels(original, original.naturalWidth || SIZE, original.naturalHeight || SIZE));
+      const px = this.pixels(original, original.naturalWidth || SIZE, original.naturalHeight || SIZE);
+      const m = classify(px.data, px.width);
       // Vector art is never a photo: shades of dark mean anti-aliased text, not a product shot.
       if (m.kind === 'tile') m.kind = 'recolor';
       return { ...m, svg };
@@ -212,7 +213,8 @@ export class ImageFixer {
     }
     if (img) {
       try {
-        return { ...classify(this.pixels(img, img.naturalWidth, img.naturalHeight)), raster: img };
+        const px = this.pixels(img, img.naturalWidth, img.naturalHeight);
+        return { ...classify(px.data, px.width), raster: img };
       } catch {
         // Tainted canvas (blob: from another origin): nothing more to do.
       }
@@ -238,7 +240,7 @@ export class ImageFixer {
     return this.canvas.getContext('2d', { willReadFrequently: true })!;
   }
 
-  private pixels(source: CanvasImageSource, w: number, h: number): Uint8ClampedArray {
+  private pixels(source: CanvasImageSource, w: number, h: number): ImageData {
     // Keep the aspect ratio so thin wordmarks aren't smeared.
     const scale = Math.min(SIZE / w, SIZE / h, 1);
     const cw = Math.max(1, Math.round(w * scale));
@@ -246,7 +248,7 @@ export class ImageFixer {
     const ctx = this.context(cw, ch);
     ctx.clearRect(0, 0, cw, ch);
     ctx.drawImage(source, 0, 0, cw, ch);
-    return ctx.getImageData(0, 0, cw, ch).data;
+    return ctx.getImageData(0, 0, cw, ch);
   }
 
   /** Generate (once per palette) a recolored copy and a CSS rule showing it. Returns the mark. */

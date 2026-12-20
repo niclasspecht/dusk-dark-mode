@@ -289,12 +289,14 @@ function rewriteCustom(value: string, role: Role, ctx: RewriteContext): string {
 export function mirrorCustomProperty(name: string, value: string, ctx: RewriteContext): [string, string][] | null {
   if (name.startsWith('--dk-')) return null;
   const asBg = rewriteCustom(value, 'bg', ctx);
-  const isColorish = asBg !== value || value.includes('var(');
+  // Vivid mid-tones (brand blues and reds) stay the same as a fill, but not as text.
+  const asText = rewriteCustom(value, 'text', ctx);
+  const isColorish = asBg !== value || asText !== value || value.includes('var(');
   if (!isColorish) return null;
   const decls: [string, string][] = [
     [name, rewriteCustom(value, roleFromName(name), ctx)],
     [roleVarName(name, 'bg')!, asBg],
-    [roleVarName(name, 'text')!, rewriteCustom(value, 'text', ctx)],
+    [roleVarName(name, 'text')!, asText],
     [roleVarName(name, 'border')!, rewriteCustom(value, 'border', ctx)],
   ];
   // Shadow copies also serve translucent fills of modal backdrops (see mirror.ts).
