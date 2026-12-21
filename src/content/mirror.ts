@@ -117,6 +117,18 @@ export function backgroundRole(style: CSSStyleDeclaration, backdrop = false): Ro
   return fixed ? 'shadow' : 'bg';
 }
 
+/**
+ * The page's own text color travels along as a custom property: it inherits
+ * exactly like `color`, so the original color of any element can be read
+ * from its computed style without switching Dusk off (which costs two style
+ * recalculations of the whole page).
+ */
+export const ORIGINAL_COLOR = '--dk-oc';
+
+export function originalColorValue(value: string): string {
+  return /^currentcolor$/i.test(value.trim()) ? 'inherit' : value;
+}
+
 export interface DeclResult {
   text: string;
   lightDark: number;
@@ -171,6 +183,7 @@ export function mirrorDeclarations(style: CSSStyleDeclaration, ctx: RewriteConte
     if (value.includes('light-dark(')) lightDark++;
     const imp = style.getPropertyPriority(prop) ? '!important' : '';
     text += `${prop}:${rewriteValue(value, role, ctx)}${imp};`;
+    if (prop === 'color') text += `${ORIGINAL_COLOR}:${originalColorValue(value)}${imp};`;
   }
   if (pendingShorthands) {
     const done = new Set<string>();

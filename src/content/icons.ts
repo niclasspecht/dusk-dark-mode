@@ -106,8 +106,11 @@ export class IconFixer {
     this.scheduled = true;
     const run = () => {
       this.scheduled = false;
-      const batch = [...this.pending];
+      let batch = [...this.pending];
       this.pending.clear();
+      // Many small additions (a page streaming in): one pass per document or
+      // shadow root is far cheaper than a dozen selector queries per node.
+      if (batch.length > 24) batch = [...new Set(batch.map((n) => (n as Node).getRootNode() as unknown as ParentNode))];
       for (const n of batch) this.process(n);
     };
     if ('requestIdleCallback' in window) requestIdleCallback(run, { timeout: 400 });
@@ -118,6 +121,7 @@ export class IconFixer {
     this.active = false;
     this.pending.clear();
     this.state = new WeakMap();
+    this.seen = new WeakMap();
     for (const root of roots) root.querySelectorAll(`[${ICON_ATTR}]`).forEach((el) => el.removeAttribute(ICON_ATTR));
   }
 
@@ -138,7 +142,17 @@ export class IconFixer {
     }
   }
 
+  /** Elements (and pseudo-element parts) already looked at. */
+  private seen = new WeakMap<Element, string>();
+  private firstLook(el: Element, key: string): boolean {
+    const had = this.seen.get(el) ?? '';
+    if (had.includes(key)) return false;
+    this.seen.set(el, had + key);
+    return true;
+  }
+
   private fixMask(el: Element, part: Part): void {
+    if (!this.firstLook(el, `m${part}|`)) return;
     const cs = getComputedStyle(el, part === 'self' ? null : `::${part}`);
     const mask = cs.maskImage || cs.webkitMaskImage;
     if (!mask || mask === 'none') return;
@@ -148,6 +162,7 @@ export class IconFixer {
   }
 
   private fixImage(el: Element, part: Part): void {
+    if (!this.firstLook(el, `i${part}|`)) return;
     if (!this.images.active || el instanceof HTMLImageElement || el.textContent?.trim()) return;
     const cs = getComputedStyle(el, part === 'self' ? null : `::${part}`);
     const url = /url\(\s*["']?([^"')]+)["']?\s*\)/.exec(cs.backgroundImage)?.[1];

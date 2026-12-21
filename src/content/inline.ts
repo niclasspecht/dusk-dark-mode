@@ -1,5 +1,6 @@
 import type { Role } from '../color/transform.ts';
 import { mirrorCustomProperty, rewriteValue, type RewriteContext } from '../color/value.ts';
+import { ORIGINAL_COLOR, originalColorValue } from './mirror.ts';
 import { backgroundRole, PROP_ROLES } from './mirror.ts';
 
 /**
@@ -46,7 +47,11 @@ export class InlineStyler {
   }
 
   processTree(root: Node): void {
-    if (root instanceof Element) this.process(root);
+    // One native selector match per element instead of looking at each attribute.
+    if (root instanceof Element) {
+      if (root.matches(INLINE_SELECTOR)) this.process(root);
+      if (!root.firstElementChild) return;
+    }
     if (root instanceof Element || root instanceof Document || root instanceof DocumentFragment) {
       root.querySelectorAll(INLINE_SELECTOR).forEach((el) => this.process(el));
     }
@@ -55,6 +60,11 @@ export class InlineStyler {
   private set(el: Styled, saved: Map<string, Saved>, prop: string, value: string, orig: string, prio: string) {
     el.style.setProperty(prop, value, prio);
     saved.set(prop, { orig, prio, mine: el.style.getPropertyValue(prop) });
+  }
+
+  /** Keep the original text color readable (see ORIGINAL_COLOR). */
+  private setOriginalColor(el: Styled, saved: Map<string, Saved>, orig: string, prio: string) {
+    this.set(el, saved, ORIGINAL_COLOR, originalColorValue(orig), '', prio);
   }
 
   process(el: Element): void {
@@ -76,6 +86,7 @@ export class InlineStyler {
       if (mapped === v) continue;
       saved ??= new Map();
       this.set(el, saved, prop, mapped, '', '');
+      if (prop === 'color') this.setOriginalColor(el, saved, v, '');
     }
 
     if (style.length) {
@@ -105,6 +116,10 @@ export class InlineStyler {
           continue;
         }
         const mapped = rewriteValue(value, role, ctx);
+        if (prop === 'color' && style.getPropertyValue(ORIGINAL_COLOR) !== originalColorValue(value)) {
+          saved ??= new Map();
+          this.setOriginalColor(el, saved, value, prio);
+        }
         if (mapped === value) continue;
         saved ??= new Map();
         this.set(el, saved, prop, mapped, value, prio);

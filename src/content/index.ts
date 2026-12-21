@@ -212,6 +212,11 @@ function scheduleSync(scope: Scope | null): void {
 
 let evaluateTimer: ReturnType<typeof setTimeout> | undefined;
 function scheduleEvaluate(delay: number): void {
+  if (__DEBUG__) {
+    const log = JSON.parse(document.documentElement.dataset.duskSched ?? '[]');
+    log.push(`${Math.round(performance.now())} ${mode} ${(new Error().stack ?? '').split('\n').slice(2, 5).map((l) => l.trim().split(' ')[1]).join('<')}`);
+    document.documentElement.dataset.duskSched = JSON.stringify(log);
+  }
   // Something changed after loading (a theme switch, the system scheme):
   // look properly. Sites shuffle their theme attributes while loading; the
   // trusted check still verifies a native theme on screen then.
@@ -517,7 +522,16 @@ const originalBackground = (el: Element) => inline.originalBackground(el);
 
 /** Run `fn` with all of Dusk's styles off and without transitions, within this task. */
 function withoutDusk<T>(fn: () => T): T {
+  // Nothing of Dusk's is on the page yet (first analysis of a first visit):
+  // the page is already original. Each extra stylesheet switch would cost a
+  // style recalculation of the whole page, so only pay for what's needed.
+  if (isTop && mode === 'off') return transitionsRunning() ? withoutTransitions(fn) : fn();
   return withoutTransitions(() => withoutDuskStyles(fn));
+}
+
+/** Is the page itself animating colors right now (theme fades while loading)? */
+function transitionsRunning(): boolean {
+  return document.getAnimations().some((a) => a instanceof CSSTransition && a.playState === 'running');
 }
 
 function withoutDuskStyles<T>(fn: () => T): T {
@@ -658,6 +672,7 @@ function evaluateNow(): void {
   if (!ready) return;
   evaluated = true;
   dropProvisional();
+  releaseHold();
   const siteMode = siteModeFor(settings, host);
   const blocked = allowedNow();
   if (blocked) return setState('off', blocked, anchor);
@@ -801,7 +816,9 @@ const observer = new MutationObserver((records) => {
           watchThemeSwitches();
         }
         if (isStyleNode(n) || n.querySelector('style,link[rel~="stylesheet" i]')) changed.add(scopeOf(n));
-        if (active) findShadows(n);
+        // Shadow roots made by scripts are reported by the page hook;
+        // declarative ones from the parser are collected once it's done.
+        if (active && document.readyState !== 'loading' && n.firstElementChild) findShadows(n);
         if (transform) {
           timed('inline', () => inline.processTree(n));
           images.scan(n);
@@ -852,9 +869,32 @@ const themeObserver = new MutationObserver((records) => {
       return;
     }
     nativeVerdict = null;
+  } else if (mode === 'native' && (!rootSwitch.key || rootSwitch.intact())) {
+    // Our switch still stands (sites shuffle their other theme attributes
+    // around it): a quick look at the screen is enough.
+    confirmNative(300);
+    return;
   }
   scheduleEvaluate(300);
 });
+
+let confirmTimer: ReturnType<typeof setTimeout> | undefined;
+/** The site's own theme should still be on: check the screen cheaply, analyse fully only if not. */
+function confirmNative(delay: number): void {
+  clearTimeout(confirmTimer);
+  confirmTimer = setTimeout(
+    () =>
+      idle(() => {
+        if (mode !== 'native') return;
+        const now = sampleViewport();
+        if (__DEBUG__) document.documentElement.dataset.duskConfirm = `${Math.round(performance.now())} light=${now.lightRatio.toFixed(2)} pts=${now.points} canvas=${now.canvas} seen=${now.canvasSeen.toFixed(2)}`;
+        // Too little to see (a consent wall covers the page): no reason to doubt.
+        if (now.points >= NATIVE_MIN_POINTS && !looksNativeDark(now)) scheduleEvaluate(0);
+        else schedulePatch();
+      }),
+    delay,
+  );
+}
 const watchThemeSwitches = () => {
   for (const el of [document.documentElement, document.body]) {
     if (el) themeObserver.observe(el, { attributes: true, attributeOldValue: true });
@@ -1023,10 +1063,16 @@ async function init(): Promise<void> {
 
   const onReady = () => {
     watchThemeSwitches();
-    // With a decision already in place (remembered, or made at the first
-    // frame), the confirming analysis doesn't need to hold up the page.
-    if (evaluated || saved) idle(evaluate);
-    else evaluate();
+    if (mode !== 'off') findShadows(document); // declarative shadow roots from the parser
+    // Decided at the first frame on a page that already showed content:
+    // nothing to confirm. A remembered decision is confirmed (cheaply) when
+    // the page is idle; a page that was still blank is looked at again.
+    if (!evaluated && !saved) evaluate();
+    else if (!evaluated || unsettled)
+      // Checked again when idle: the load event may have looked meanwhile.
+      idle(() => {
+        if (!evaluated || unsettled) evaluate();
+      });
   };
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', onReady, { once: true });
   else onReady();
@@ -1037,16 +1083,10 @@ async function init(): Promise<void> {
   // stored light theme): a quick look at the screen catches that.
   const recheck = () => {
     if (unsettled) evaluate();
-    else if (mode === 'native')
-      idle(() => {
-        if (mode !== 'native') return;
-        if (!looksNativeDark(sampleViewport())) scheduleEvaluate(0);
-        else schedulePatch(); // bars that only appeared while loading
-      });
+    else if (mode === 'native') confirmNative(0); // also patches bars that only appeared while loading
   };
   const onLoad = () => {
     recheck();
-    setTimeout(recheck, 1500);
     setTimeout(recheck, 4000);
   };
   if (document.readyState !== 'complete') addEventListener('load', onLoad, { once: true });

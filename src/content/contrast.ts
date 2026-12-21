@@ -2,6 +2,10 @@ declare const __DEBUG__: boolean;
 import { formatColor, oklchToLinearSrgb, type Oklch } from '../color/convert.ts';
 import { parseColor } from '../color/parse.ts';
 import type { Palette } from '../color/transform.ts';
+import { ORIGINAL_COLOR } from './mirror.ts';
+
+/** Text color when a page sets none: black. */
+const DEFAULT_TEXT: Oklch = { l: 0, c: 0, h: 0, a: 1 };
 
 /**
  * Last line of defense for readability. Stylesheet mirroring maps every
@@ -145,6 +149,7 @@ export class ContrastFixer {
       this.surfaces = new WeakMap();
       this.images = new WeakMap();
       this.veils = new WeakMap();
+      this.inBand = new WeakSet();
       const end = performance.now() + Math.max(SLICE_MS, deadline?.timeRemaining() ?? 0);
       for (const node of this.pending) {
         this.pending.delete(node);
@@ -182,11 +187,16 @@ export class ContrastFixer {
     if (!this.active) return;
     if (host instanceof Text) {
       this.done.delete(host);
+      if (host.parentElement) this.checked.delete(host.parentElement);
       if (host.parentNode) this.scan(host.parentNode);
       return;
     }
     const walker = document.createTreeWalker(host, NodeFilter.SHOW_TEXT);
-    for (let t = walker.nextNode(); t; t = walker.nextNode()) this.done.delete(t as Text);
+    for (let t = walker.nextNode(); t; t = walker.nextNode()) {
+      this.done.delete(t as Text);
+      const el = (t as Text).assignedSlot ?? t.parentElement;
+      if (el) this.checked.delete(el);
+    }
     this.scan(host);
   }
 
@@ -199,6 +209,9 @@ export class ContrastFixer {
   reset(roots: Iterable<Document | ShadowRoot>): void {
     this.surfaces = new WeakMap();
     this.done = new WeakSet();
+    this.checked = new WeakSet();
+    this.far = [];
+    this.farSet = new WeakSet();
     for (const root of roots) {
       root.querySelectorAll(`[${INK_ATTR}],[${BUTTON_ATTR}]`).forEach(unmark);
       this.scan(root);
@@ -210,6 +223,9 @@ export class ContrastFixer {
     this.pending.clear();
     this.surfaces = new WeakMap();
     this.done = new WeakSet();
+    this.checked = new WeakSet();
+    this.far = [];
+    this.farSet = new WeakSet();
     for (const root of roots) {
       root.querySelectorAll(`[${INK_ATTR}],[${BUTTON_ATTR}]`).forEach(unmark);
     }
@@ -218,18 +234,109 @@ export class ContrastFixer {
   /** Returns false when the time slice ran out before the subtree was done. */
   private process(node: Node, end: number): boolean {
     if (!this.active || !node.isConnected) return true;
-    const walker = document.createTreeWalker(node, NodeFilter.SHOW_TEXT);
+    // Whole parts of the page far from the viewport are skipped in one step
+    // (and remembered for when the reader scrolls there). Positions are only
+    // measured along the edge of the visible band: inside an element that
+    // lies completely within it, everything does too.
+    const inBand = this.inBand;
+    const walker = document.createTreeWalker(node, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, {
+      acceptNode: (n) => {
+        if (n.nodeType !== 1) return NodeFilter.FILTER_ACCEPT;
+        const el = n as Element;
+        if (SKIP_TAGS.has(el.tagName) || this.farSet.has(el)) return NodeFilter.FILTER_REJECT;
+        const parent = el.parentNode;
+        if (parent && inBand.has(parent as Element)) {
+          inBand.add(el);
+          return NodeFilter.FILTER_SKIP;
+        }
+        return this.near(el) ? NodeFilter.FILTER_SKIP : NodeFilter.FILTER_REJECT;
+      },
+    });
     let count = 0;
     for (let t = walker.nextNode(); t; t = walker.nextNode()) {
       // Slotted text inherits from (and is painted inside) its slot.
       const el = (t as Text).assignedSlot ?? t.parentElement;
-      if (!el || this.done.has(t as Text) || SKIP_TAGS.has(el.tagName)) continue;
-      if (!t.nodeValue || !t.nodeValue.trim()) continue;
+      if (!el || this.done.has(t as Text)) continue;
       this.done.add(t as Text);
+      if (this.checked.has(el) || !t.nodeValue || !t.nodeValue.trim()) continue;
+      this.checked.add(el);
       this.check(el);
       if (++count % 32 === 0 && performance.now() > end) return false;
     }
     return true;
+  }
+
+  /** Elements lying completely within the band around the viewport (this slice). */
+  private inBand = new WeakSet<Node>();
+
+  // --- Lazy checking ---------------------------------------------------------
+  // Text more than a screen or two away from the viewport waits. Scrolling
+  // (of the page or of any scroll container) brings it in.
+
+  /** Elements already checked (several text nodes share one parent). */
+  private checked = new WeakSet<Element>();
+  /** Waiting elements, with their position on the page when they were seen. */
+  private far: { el: Element; y: number }[] = [];
+  private farSet = new WeakSet<Element>();
+  private scrollHooked = false;
+  private scrollTimer: ReturnType<typeof setTimeout> | undefined;
+  private innerScrolled = false;
+
+  private near(el: Element): boolean {
+    const r = el.getBoundingClientRect();
+    // Hidden (menus, tabs) or display:contents: no position to wait for.
+    if (r.width === 0 && r.height === 0) return true;
+    const top = -innerHeight;
+    const bottom = innerHeight * 2;
+    if (r.top < bottom && r.bottom > top) {
+      // Fixed and sticky things can leave their box; only plain flow is trusted.
+      if (r.top >= top && r.bottom <= bottom) this.inBand.add(el);
+      return true;
+    }
+    if (!this.farSet.has(el)) {
+      this.farSet.add(el);
+      this.far.push({ el, y: r.top + scrollY });
+      this.hookScroll();
+    }
+    return false;
+  }
+
+  private hookScroll(): void {
+    if (this.scrollHooked) return;
+    this.scrollHooked = true;
+    const onScroll = (e: Event) => {
+      if (e.target !== document && e.target !== window) this.innerScrolled = true;
+      if (this.scrollTimer !== undefined) return;
+      this.scrollTimer = setTimeout(() => {
+        this.scrollTimer = undefined;
+        this.bringNear();
+      }, 150);
+    };
+    addEventListener('scroll', onScroll, { capture: true, passive: true });
+    addEventListener('resize', onScroll, { passive: true });
+  }
+
+  private bringNear(): void {
+    if (!this.active || !this.far.length) return;
+    const top = scrollY - innerHeight;
+    const bottom = scrollY + innerHeight * 2;
+    const inner = this.innerScrolled;
+    this.innerScrolled = false;
+    const keep: { el: Element; y: number }[] = [];
+    for (const entry of this.far) {
+      let { y } = entry;
+      // Inside a scroll container the remembered page position says nothing: measure.
+      if (inner) {
+        const r = entry.el.getBoundingClientRect();
+        y = r.top + scrollY;
+      }
+      if (!entry.el.isConnected) this.farSet.delete(entry.el);
+      else if (y < bottom && y > top - innerHeight * 4) {
+        this.farSet.delete(entry.el);
+        this.scan(entry.el);
+      } else keep.push(entry);
+    }
+    this.far = keep;
   }
 
   private check(el: Element): void {
@@ -238,7 +345,8 @@ export class ContrastFixer {
     // On a picture (background image, or an <img> under the text) the page
     // chose its text color for that picture: restore light vs dark from the original.
     if (!surface || (surface.plain && this.overImage(el, surface.el))) {
-      this.overImages.push(el);
+      // Under the site's own dark theme, text on pictures is the site's design.
+      if (this.buttons) this.overImages.push(el);
       return;
     }
     // On Dusk's own background, Dusk's text colors apply and are fine. Under a
@@ -310,15 +418,36 @@ export class ContrastFixer {
   private fixOverImages(): void {
     const els = this.overImages;
     this.overImages = [];
-    if (!this.readOriginal) return;
-    const originals = this.readOriginal(els);
-    // Read everything first, then write: interleaving would force a style recalc per element.
-    const now = els.map((el) => (el.isConnected ? parseColor(getComputedStyle(el).color) : null));
+    // The original color comes along in a custom property (ORIGINAL_COLOR):
+    // one ordinary style read, no switching Dusk off. Read everything first,
+    // then write: interleaving would force a style recalc per element.
+    const now: (Oklch | null)[] = [];
+    const orig: (Oklch | null)[] = [];
+    const unknown: number[] = [];
     els.forEach((el, i) => {
-      const orig = originals[i] && parseColor(originals[i]!);
+      if (!el.isConnected) {
+        now.push(null);
+        orig.push(null);
+        return;
+      }
+      const cs = getComputedStyle(el);
+      now.push(parseColor(cs.color));
+      const value = cs.getPropertyValue(ORIGINAL_COLOR).trim();
+      // Nothing set anywhere up the tree: the browser default, black.
+      const c = value ? parseColor(value) : DEFAULT_TEXT;
+      orig.push(c);
+      if (!c) unknown.push(i);
+    });
+    // Colors the custom property can't express (color-mix() …): the slow way, rarely.
+    if (unknown.length && this.readOriginal) {
+      const read = this.readOriginal(unknown.map((i) => els[i]));
+      unknown.forEach((i, k) => (orig[i] = read[k] ? parseColor(read[k]!) : null));
+    }
+    els.forEach((el, i) => {
+      const o = orig[i];
       const cur = now[i];
-      if (!orig || !cur || orig.a < 0.3) return;
-      const wantLight = orig.l >= 0.6;
+      if (!o || !cur || o.a < 0.3) return;
+      const wantLight = o.l >= 0.6;
       if (wantLight !== cur.l >= 0.6) el.setAttribute(INK_ATTR, wantLight ? 'light' : 'dark');
     });
   }
