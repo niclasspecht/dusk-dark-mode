@@ -196,6 +196,9 @@ export class SheetRegistry {
     );
   }
 
+  /** Counts mirror sheets rewritten (styles that arrived or changed). */
+  rewrites = 0;
+
   /** Mirror entry for a source, recomputed only when the source changed. */
   entryFor(src: Source): Entry {
     let entry = this.entries.get(src.sheet);
@@ -255,6 +258,7 @@ export class SheetRegistry {
           entry.mirror.replaceSync('');
         }
         entry.applied = text;
+        this.rewrites++;
       }
     }
     return entry;
@@ -289,8 +293,10 @@ export class Scope {
   }
 
   /** Bring every mirror up to date and make sure they are adopted in order. */
-  sync(): void {
+  /** Returns true when the applied styles changed. */
+  sync(): boolean {
     const mode = this.registry.mode;
+    const rewrites = this.registry.rewrites;
     const order: CSSStyleSheet[] = [];
     const data: SheetMirror[] = [];
     const sources = this.registry.collect(this.root);
@@ -303,17 +309,19 @@ export class Scope {
     // A component that has no styles yet may be about to add its own, and
     // some only do so while adoptedStyleSheets is empty. Stay out until then.
     const unstyled = this.root instanceof ShadowRoot && !sources.length;
-    this.adopt(mode && !unstyled ? [...this.bases, ...order] : []);
+    const adopted = this.adopt(mode && !unstyled ? [...this.bases, ...order] : []);
+    return adopted || this.registry.rewrites !== rewrites;
   }
 
-  private adopt(ours: CSSStyleSheet[]): void {
+  private adopt(ours: CSSStyleSheet[]): boolean {
     const current = this.root.adoptedStyleSheets;
     // Keep everything we didn't put here ourselves (page sheets, temporary helpers).
     const page = current.filter((s) => !this.order.includes(s) && !ours.includes(s));
     const next = [...page, ...ours];
     this.order = ours;
-    if (next.length === current.length && next.every((s, i) => s === current[i])) return;
+    if (next.length === current.length && next.every((s, i) => s === current[i])) return false;
     this.root.adoptedStyleSheets = next;
+    return true;
   }
 
   detach(): void {

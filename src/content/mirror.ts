@@ -126,7 +126,10 @@ export function backgroundRole(style: CSSStyleDeclaration, backdrop = false): Ro
 export const ORIGINAL_COLOR = '--dk-oc';
 
 export function originalColorValue(value: string): string {
-  return /^currentcolor$/i.test(value.trim()) ? 'inherit' : value;
+  if (/^currentcolor$/i.test(value.trim())) return 'inherit';
+  // Custom properties are rewritten by Dusk too: var() would resolve to the
+  // dark theme's value. Unknown: read with Dusk off when it matters.
+  return value.includes('var(') ? 'unknown' : value;
 }
 
 export interface DeclResult {

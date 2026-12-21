@@ -80,10 +80,11 @@ export function inks(p: Palette): Inks {
 export function contrastCss(p: Palette): string {
   const k = inks(p);
   return (
-    `[${INK_ATTR}=light]{color:${formatColor(k.light)}!important}` +
-    `[${INK_ATTR}=dark]{color:${formatColor(k.dark)}!important}` +
-    `[${BUTTON_ATTR}=""]{background-color:${formatColor(k.button)}!important;border-color:${formatColor(k.buttonBorder)}!important;color:${formatColor(k.dark)}!important}` +
-    `[${BUTTON_ATTR}=lift]{background-color:var(${LIFT_VAR})!important;border-color:var(${LIFT_VAR})!important}`
+    // Two never-matching ids lift the rules over sites' own !important colors.
+    `[${INK_ATTR}=light]:not(#_):not(#_){color:${formatColor(k.light)}!important}` +
+    `[${INK_ATTR}=dark]:not(#_):not(#_){color:${formatColor(k.dark)}!important}` +
+    `[${BUTTON_ATTR}=""]:not(#_):not(#_){background-color:${formatColor(k.button)}!important;border-color:${formatColor(k.buttonBorder)}!important;color:${formatColor(k.dark)}!important}` +
+    `[${BUTTON_ATTR}=lift]:not(#_):not(#_){background-color:var(${LIFT_VAR})!important;border-color:var(${LIFT_VAR})!important}`
   );
 }
 
@@ -203,6 +204,21 @@ export class ContrastFixer {
   /** Content moved into a slot (components render their template after attaching). */
   slotChanged(slot: HTMLSlotElement): void {
     for (const n of slot.assignedNodes({ flatten: true })) this.rescan(n);
+  }
+
+  /**
+   * New styles arrived: look again at text Dusk recolored. The marks stay
+   * on meanwhile (no flash); a check against the new surfaces replaces them
+   * if they're wrong now.
+   */
+  revisit(root: Document | ShadowRoot): void {
+    if (__DEBUG__) document.documentElement.dataset.duskRevisit = (document.documentElement.dataset.duskRevisit ?? '') + ` ${Math.round(performance.now())}:${this.active}`;
+    if (!this.active) return;
+    for (const el of root.querySelectorAll(`[${INK_ATTR}]`)) {
+      this.checked.delete(el);
+      for (let n = el.firstChild; n; n = n.nextSibling) if (n.nodeType === 3) this.done.delete(n as Text);
+      this.scan(el);
+    }
   }
 
   /** Colors changed (theme, sliders): look at everything again. */
@@ -352,7 +368,11 @@ export class ContrastFixer {
     // On Dusk's own background, Dusk's text colors apply and are fine. Under a
     // site's own dark theme they don't: widgets the theme forgot (consent
     // dialogs) keep dark text on the now dark surfaces.
-    if (surface.plain && this.buttons) return;
+    if (surface.plain && this.buttons) {
+      // Marked against a surface that has since been themed (a late stylesheet).
+      if (el.hasAttribute(INK_ATTR)) el.removeAttribute(INK_ATTR);
+      return;
+    }
     const cs = getComputedStyle(el);
     const fg = parseColor(cs.color);
     if (!fg || fg.a === 0) return;
@@ -373,6 +393,7 @@ export class ContrastFixer {
     const k = inks(this.getPalette());
     const ink = contrast(k.light, surface.color) >= contrast(k.dark, surface.color) ? 'light' : 'dark';
     el.setAttribute(INK_ATTR, ink);
+    if (__DEBUG__) el.setAttribute('data-dusk-inkwhy', `${Math.round(performance.now())} ${surface.el.tagName}.${surface.el.className} ${formatColor(surface.color)} fg=${cs.color} r=${ratio.toFixed(2)}`);
   }
 
   /** Is an image painted under this element's text (between it and its surface)? */
@@ -447,8 +468,13 @@ export class ContrastFixer {
       const o = orig[i];
       const cur = now[i];
       if (!o || !cur || o.a < 0.3) return;
-      const wantLight = o.l >= 0.6;
-      if (wantLight !== cur.l >= 0.6) el.setAttribute(INK_ATTR, wantLight ? 'light' : 'dark');
+      // Colored text (links, brand accents) in mid tones keeps its hue light in
+      // Dusk's theme, which reads on pictures too; only clearly dark ink flips.
+      const wantLight = o.l >= (o.c >= 0.08 ? 0.5 : 0.6);
+      if (wantLight !== cur.l >= 0.6) {
+        el.setAttribute(INK_ATTR, wantLight ? 'light' : 'dark');
+        if (__DEBUG__) el.setAttribute('data-dusk-inkwhy', `image o=${formatColor(o)} cur=${formatColor(cur)}`);
+      }
     });
   }
 

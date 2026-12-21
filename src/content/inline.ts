@@ -1,3 +1,4 @@
+import { parseColor } from '../color/parse.ts';
 import type { Role } from '../color/transform.ts';
 import { mirrorCustomProperty, rewriteValue, type RewriteContext } from '../color/value.ts';
 import { ORIGINAL_COLOR, originalColorValue } from './mirror.ts';
@@ -57,6 +58,31 @@ export class InlineStyler {
     }
   }
 
+  /** Per inline SVG: its background plate (true when it should stay untouched), or null. */
+  private plates = new WeakMap<SVGSVGElement, Element | true | null>();
+
+  private plateOf(svg: SVGSVGElement): Element | true | null {
+    let plate = this.plates.get(svg);
+    if (plate !== undefined) return plate;
+    plate = null;
+    // Shapes are painted in document order: a plate comes first.
+    const first = svg.querySelector('[fill]:not([fill="none"])');
+    const c = first instanceof SVGGraphicsElement ? parseColor(first.getAttribute('fill') ?? '') : null;
+    if (first && c && c.a >= 0.9 && (c.l >= 0.6 || c.c >= 0.1)) {
+      try {
+        const box = (first as SVGGraphicsElement).getBBox();
+        const vb = svg.viewBox.baseVal;
+        const w = vb?.width || svg.width.baseVal.value;
+        const h = vb?.height || svg.height.baseVal.value;
+        if (w > 0 && h > 0 && box.width * box.height >= 0.7 * w * h) plate = c.c >= 0.1 ? first : true;
+      } catch {
+        /* not rendered */
+      }
+    }
+    this.plates.set(svg, plate);
+    return plate;
+  }
+
   private set(el: Styled, saved: Map<string, Saved>, prop: string, value: string, orig: string, prio: string) {
     el.style.setProperty(prop, value, prio);
     saved.set(prop, { orig, prio, mine: el.style.getPropertyValue(prop) });
@@ -82,7 +108,19 @@ export class InlineStyler {
       if (current && !fromAttr) continue; // an inline style wins over the attribute
       const v = value.trim();
       if (!v || v === 'none' || v.startsWith('url(') || /^currentcolor$/i.test(v)) continue;
-      const mapped = rewriteValue(v, role, ctx);
+      let r = role;
+      const svg = attr === 'fill' || attr === 'stroke' ? (el as SVGElement).ownerSVGElement : null;
+      if (svg) {
+        // A logo drawn on its own plate (web.de's yellow square) is complete
+        // as designed: the dark mark must stay dark on it. Only a glaring
+        // plate is toned down like other vivid surfaces.
+        const plate = this.plateOf(svg);
+        if (plate) {
+          if (plate === true || el !== plate || attr !== 'fill') continue;
+          r = 'bg';
+        }
+      }
+      const mapped = rewriteValue(v, r, ctx);
       if (mapped === v) continue;
       saved ??= new Map();
       this.set(el, saved, prop, mapped, '', '');

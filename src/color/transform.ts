@@ -184,8 +184,9 @@ export function transformArt(c: Oklch, p: Palette, mapLight: boolean): Oklch {
     if (c.l >= 0.6) return mapLight ? mapBg(c, p) : c;
     return mapText(c, p);
   }
-  // Colored: lift dark colors until they read on the dark page, keep the hue.
-  const lifted = Math.max(c.l, 0.62 + c.l * 0.1);
+  // Colored: lift dark colors until they read on the dark page, keep the
+  // hue; signal yellows and limes come down a touch, like vivid surfaces.
+  const lifted = c.l > 0.84 ? 0.84 + (c.l - 0.84) * 0.3 : Math.max(c.l, 0.62 + c.l * 0.1);
   const neutral = c.l >= 0.6 ? (mapLight ? mapBg(c, p) : c) : mapText(c, p);
   return { l: lerp(neutral.l, lifted, w), c: lerp(neutral.c, c.c, w), h: w > 0.5 ? c.h : neutral.h, a: c.a };
 }

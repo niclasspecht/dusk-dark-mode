@@ -158,7 +158,9 @@ function registerShadow(root: ShadowRoot): void {
 
 /** Rebuild a scope's mirrors and look for CSS icons its new rules draw. */
 function syncScope(scope: Scope): void {
-  scope.sync();
+  // Styles that arrived late (a sheet loaded after the first check) can
+  // change what marked text sits on.
+  if (scope.sync() && mode === 'transform') contrast.revisit(scope.root);
   if (mode === 'transform') icons.update(scope.root, scope.iconSelectors());
 }
 
