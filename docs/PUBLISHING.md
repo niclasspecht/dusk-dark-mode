@@ -18,7 +18,7 @@
 | Name | Dusk – Smart Dark Mode |
 | Category | Accessibility (or Productivity) |
 | Icon | `assets/icons/icon-128.png` |
-| Screenshots | 1280×800 or 640×400, at least 1 (before/after pairs from `node test/visual.mjs --before`) |
+| Screenshots | 1280×800 or 640×400, at least 1 (before/after pairs in `docs/screenshots/`) |
 | Small promo tile | 440×280 (optional) |
 | Privacy policy URL | public URL of `PRIVACY.md` |
 
