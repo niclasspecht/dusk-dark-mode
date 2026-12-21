@@ -237,21 +237,42 @@ export function brandHue(): number | null {
  * background, weighted by area. Used when the first screen is a dark hero
  * banner but the page below is white. Images are left out.
  */
-export function documentBrightShare(originalBackground?: (el: Element) => string | null): number {
+export function documentBrightShare(originalBackground?: (el: Element) => string | null, opts: { skipFixed?: boolean } = {}): number {
+  return documentBright(originalBackground, opts).share;
+}
+
+/**
+ * Bright share of the whole page (see documentBrightShare), plus the bright
+ * area in viewports. With skipFixed, fixed layers (consent banners, sticky
+ * headers, chat bubbles) are left out.
+ */
+export function documentBright(
+  originalBackground?: (el: Element) => string | null,
+  opts: { skipFixed?: boolean } = {},
+): { share: number; viewports: number } {
   const body = document.body;
-  if (!body) return 0;
-  const minArea = innerWidth * innerHeight * 0.04;
+  if (!body) return { share: 0, viewports: 0 };
+  const viewport = innerWidth * innerHeight;
+  const minArea = viewport * 0.04;
   let bright = 0;
   let total = 0;
   let visited = 0;
   const visit = (el: Element, inherited: number | null, depth: number): number => {
+    if (visited > 400) return 0;
     const r = el.getBoundingClientRect();
     const area = r.width * r.height;
-    if (area < minArea || ++visited > 400) return 0;
+    if (area < minArea) {
+      // Wrappers without a box of their own (display: contents, or holding
+      // only positioned children) still contain the page: look inside.
+      if (area === 0 && depth < 7 && ++visited <= 400) for (const child of el.children) visit(child, inherited, depth + 1);
+      return 0;
+    }
+    visited++;
     let own = inherited;
     if (MEDIA_TAGS.has(el.tagName)) own = null;
     else if (el !== body) {
       const cs = getComputedStyle(el);
+      if (opts.skipFixed && cs.position === 'fixed') return 0;
       const c = parseColor(originalBackground?.(el) ?? cs.backgroundColor);
       if (c && c.a >= OPAQUE) own = c.l;
       else if (cs.backgroundImage.includes('url(')) own = null;
@@ -266,7 +287,7 @@ export function documentBrightShare(originalBackground?: (el: Element) => string
     return area;
   };
   visit(body, canvasLightness(), 0);
-  return total ? bright / total : 0;
+  return { share: total ? bright / total : 0, viewports: bright / viewport };
 }
 
 /**

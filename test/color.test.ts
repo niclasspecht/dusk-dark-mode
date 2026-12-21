@@ -221,6 +221,8 @@ test('image classifier sorts artwork, mixed logos and photo cut-outs', async () 
   assert.equal(kind((i) => (i % 3 === 0 ? [246, 247, 247, 255] : [0, 0, 0, 0])), 'light');
   // Cut-out photo of a dark product: many shades of dark gray.
   assert.equal(kind((i) => (i % 2 === 0 ? [(i * 7) % 90, (i * 5) % 90, (i * 3) % 90, 255] : [0, 0, 0, 0])), 'tile');
+  // Cut-out 3D render in dark blues: made for colored backgrounds, no tile.
+  assert.equal(kind((i) => (i % 2 === 0 ? [(i * 3) % 30, 20 + ((i * 5) % 50), 90 + ((i * 7) % 110), 255] : [0, 0, 0, 0])), 'keep');
 });
 
 test('SVG recoloring lifts dark ink, keeps brand colors and fills in the default black', async () => {

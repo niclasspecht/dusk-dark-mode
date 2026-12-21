@@ -83,6 +83,7 @@ export function contrastCss(p: Palette): string {
     // Two never-matching ids lift the rules over sites' own !important colors.
     `[${INK_ATTR}=light]:not(#_):not(#_){color:${formatColor(k.light)}!important}` +
     `[${INK_ATTR}=dark]:not(#_):not(#_){color:${formatColor(k.dark)}!important}` +
+    `[${INK_ATTR}=orig]:not(#_):not(#_){color:var(${ORIGINAL_COLOR},#000)!important}` +
     `[${BUTTON_ATTR}=""]:not(#_):not(#_){background-color:${formatColor(k.button)}!important;border-color:${formatColor(k.buttonBorder)}!important;color:${formatColor(k.dark)}!important}` +
     `[${BUTTON_ATTR}=lift]:not(#_):not(#_){background-color:var(${LIFT_VAR})!important;border-color:var(${LIFT_VAR})!important}`
   );
@@ -105,6 +106,8 @@ interface Surface {
 const SKIP_TAGS = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE', 'TEXTAREA', 'OPTION', 'TITLE', 'title', 'desc', 'style']);
 const OPAQUE = 0.9;
 const SLICE_MS = 8;
+/** Picture formats without transparency: whatever lies behind them doesn't show. */
+const OPAQUE_PICTURE = /\.(jpe?g|avif)(\?|#|$)|^data:image\/(jpeg|avif)/i;
 const BUTTON_TAGS = new Set(['BUTTON', 'A', 'INPUT', 'SUMMARY', 'LABEL']);
 
 /** Parent in the rendered (flat) tree: slots and shadow hosts included. */
@@ -124,7 +127,9 @@ export class ContrastFixer {
   /** Text nodes already looked at. */
   private done = new WeakSet<Text>();
   /** Large pictures on the page, measured once per slice (see overImage). */
-  private imageRects: { el: Element; r: DOMRect }[] | null = null;
+  private imageRects: { el: Element; r: DOMRect; opaque: boolean }[] | null = null;
+  /** Set by overImage: the picture found is fully opaque (a video, a JPEG). */
+  private opaquePicture = false;
   /**
    * Marks are written after each slice, not between reads: every write
    * would make the next style read recalculate the page's styles.
@@ -139,6 +144,10 @@ export class ContrastFixer {
   }
   /** Text over images, waiting for its original color (see readOriginal). */
   private overImages: Element[] = [];
+  /** Text in overImages lying on a fully opaque picture. */
+  private onOpaque = new WeakSet<Element>();
+  /** Text found on pictures, looked at again when new styles arrive (see revisit). */
+  private onPictures = new Set<Element>();
   /**
    * Reads the page's own text colors with Dusk's styles off (one batch, in
    * a single task). Set by the content script.
@@ -227,11 +236,51 @@ export class ContrastFixer {
   revisit(root: Document | ShadowRoot): void {
     if (__DEBUG__) document.documentElement.dataset.duskRevisit = (document.documentElement.dataset.duskRevisit ?? '') + ` ${Math.round(performance.now())}:${this.active}`;
     if (!this.active) return;
-    for (const el of root.querySelectorAll(`[${INK_ATTR}]`)) {
+    // Marked text, and text on pictures: its color may have been checked
+    // before the stylesheet that recolors it was there.
+    const again = [...root.querySelectorAll(`[${INK_ATTR}]`)];
+    for (const el of this.onPictures) {
+      if (!el.isConnected) this.onPictures.delete(el);
+      else if (el.getRootNode() === root && !el.hasAttribute(INK_ATTR)) again.push(el);
+    }
+    this.lookAgain(again);
+  }
+
+  /**
+   * Text on pictures, once more: when the page has loaded, its last
+   * stylesheets may have recolored it after it was looked at.
+   */
+  revisitPictures(): void {
+    if (!this.active || !this.buttons) return;
+    const again: Element[] = [];
+    for (const el of this.onPictures) {
+      if (!el.isConnected) this.onPictures.delete(el);
+      else again.push(el);
+    }
+    this.lookAgain(again);
+  }
+
+  private lookAgain(els: Element[]): void {
+    for (const el of els) {
       this.checked.delete(el);
       for (let n = el.firstChild; n; n = n.nextSibling) if (n.nodeType === 3) this.done.delete(n as Text);
       this.scan(el);
     }
+  }
+
+  /**
+   * A large picture (a hero video, a banner) got its size or first frame
+   * only after the text on it was looked at: look at that text again.
+   */
+  pictureArrived(pic: Element): void {
+    if (!this.active || !this.buttons) return;
+    const r = pic.getBoundingClientRect();
+    if (r.width * r.height < innerWidth * innerHeight * 0.1) return;
+    this.imageRects = null;
+    // Text laid over a picture is its sibling a few levels up, not its child.
+    let box: Element = pic;
+    for (let i = 0; i < 4 && box.parentElement && box.parentElement !== document.body; i++) box = box.parentElement;
+    this.rescan(box);
   }
 
   /** Colors changed (theme, sliders): look at everything again. */
@@ -242,6 +291,7 @@ export class ContrastFixer {
     this.far = [];
     this.farSet = new WeakSet();
     this.writes = [];
+    this.onPictures.clear();
     for (const root of roots) {
       root.querySelectorAll(`[${INK_ATTR}],[${BUTTON_ATTR}]`).forEach(unmark);
       this.scan(root);
@@ -257,6 +307,7 @@ export class ContrastFixer {
     this.far = [];
     this.farSet = new WeakSet();
     this.writes = [];
+    this.onPictures.clear();
     for (const root of roots) {
       root.querySelectorAll(`[${INK_ATTR}],[${BUTTON_ATTR}]`).forEach(unmark);
     }
@@ -408,7 +459,12 @@ export class ContrastFixer {
     // chose its text color for that picture: restore light vs dark from the original.
     if (!surface || (surface.plain && this.overImage(el, surface.el))) {
       // Under the site's own dark theme, text on pictures is the site's design.
-      if (this.buttons) this.overImages.push(el);
+      if (this.buttons) {
+        this.overImages.push(el);
+        if (this.onPictures.size < 1000) this.onPictures.add(el);
+        if (surface && this.opaquePicture) this.onOpaque.add(el);
+        this.opaquePicture = false;
+      }
       return;
     }
     // On Dusk's own background, Dusk's text colors apply and are fine. Under a
@@ -455,7 +511,8 @@ export class ContrastFixer {
       const pics = [...Array.from(document.images), ...Array.from(document.getElementsByTagName('video'))];
       for (let i = 0; i < pics.length && this.imageRects.length < 400; i++) {
         const r = pics[i].getBoundingClientRect();
-        if (r.width * r.height >= 4000 && r.bottom > -innerHeight && r.top < innerHeight * 3) this.imageRects.push({ el: pics[i], r });
+        if (r.width * r.height >= 4000 && r.bottom > -innerHeight && r.top < innerHeight * 3)
+          this.imageRects.push({ el: pics[i], r, opaque: pics[i] instanceof HTMLVideoElement || OPAQUE_PICTURE.test((pics[i] as HTMLImageElement).currentSrc) });
       }
     }
     if (!this.imageRects.length) return false;
@@ -468,7 +525,11 @@ export class ContrastFixer {
     // Up to and including the surface: a hero video often sits right inside the tile behind the text.
     for (let depth = 0; cur && depth < 8; depth++, cur = cur === surfaceEl ? null : flatParent(cur)) {
       const c = cur;
-      if (under.some(({ el: img }) => c.contains(img))) return true;
+      const hit = under.find(({ el: img }) => c.contains(img));
+      if (hit) {
+        this.opaquePicture = hit.opaque;
+        return true;
+      }
       // A mostly opaque veil (frosted caption bars on teaser photos) hides
       // whatever picture lies further back: the text sits on the veil.
       if (this.isVeil(cur)) return false;
@@ -521,6 +582,15 @@ export class ContrastFixer {
       if (!o || !cur || o.a < 0.3) return;
       // Colored text (links, brand accents) in mid tones keeps its hue light in
       // Dusk's theme, which reads on pictures too; only clearly dark ink flips.
+      // On a fully opaque picture (a video, a photo) the page's own colors were
+      // chosen for exactly that picture: give the text its original color back.
+      if (this.onOpaque.has(el) && !unknown.includes(i)) {
+        // Still (or again) in its own color: nothing to do.
+        if (Math.abs(o.l - cur.l) < 0.12) return;
+        el.setAttribute(INK_ATTR, 'orig');
+        if (__DEBUG__) el.setAttribute('data-dusk-inkwhy', `opaque image o=${formatColor(o)} cur=${formatColor(cur)}`);
+        return;
+      }
       const wantLight = o.l >= (o.c >= 0.08 ? 0.5 : 0.6);
       if (wantLight !== cur.l >= 0.6) {
         el.setAttribute(INK_ATTR, wantLight ? 'light' : 'dark');

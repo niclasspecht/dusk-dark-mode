@@ -98,7 +98,11 @@ export function classify(data: Uint8ClampedArray, width = Math.round(Math.sqrt(d
     if (lightNeutral / ink >= 0.6) return { kind: 'light', dark, light };
     return { kind: 'keep', dark, light };
   }
-  return { kind: dark >= 0.4 ? 'tile' : 'keep', dark, light };
+  // A light tile is for cut-out photos of dark products (a black cable, a
+  // speaker): mostly dark neutral. Dark colored renders (a navy 3D
+  // illustration with a glow) are made for colored backgrounds and sit fine
+  // on a dark page.
+  return { kind: dark >= 0.4 && darkNeutral / ink >= 0.25 ? 'tile' : 'keep', dark, light };
 }
 
 

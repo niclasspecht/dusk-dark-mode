@@ -12,7 +12,7 @@ import {
   THEMES,
   type Settings,
 } from '../shared/settings.ts';
-import { documentBrightShare, sampleViewport, type Sample } from './detect.ts';
+import { documentBright, documentBrightShare, sampleViewport, type Sample } from './detect.ts';
 import { ContrastFixer, contrastCss } from './contrast.ts';
 import { ICON_CSS, IconFixer } from './icons.ts';
 import { imageCss, ImageFixer } from './images.ts';
@@ -98,6 +98,9 @@ let nativeVerdict: { signature: string; theme: string | null | undefined } | nul
 let switchFights = 0;
 /** Native theme candidates that failed in this page's last trial (remembered per site). */
 let nativeTried: string | undefined;
+/** The site's own dark theme left large bright surfaces (header, footer, cards): use Dusk's instead. */
+let nativePartial = false;
+let partialChecked = false;
 let unsettled = true;
 let ctx: RewriteContext = createContext(buildPalette(settings, anchor, brand));
 
@@ -591,9 +594,14 @@ function tryNative(sample: Sample): string | null | undefined {
   if (!candidates.length) return undefined;
   // Switching modes just to test is not free, so remember the answer.
   const signature = `${weight}|${candidates.join(',')}`;
+  const tried = candidates.map(String).join(',');
+  // The site's theme was seen to leave bright parts behind on this page.
+  if (nativePartial || (__DEBUG__ && location.search.includes('dusknative=0'))) {
+    nativeTried = tried;
+    return undefined;
+  }
   if (mode !== 'native' && nativeVerdict?.signature === signature) return nativeVerdict.theme;
   // Tried on an earlier visit with the same candidates and none made the page dark.
-  const tried = candidates.map(String).join(',');
   if (mode !== 'native' && saved?.n === tried) return undefined;
   // Already in the site's dark theme: just confirm it still looks dark.
   if (mode === 'native' && candidates.includes(rootSwitch.key)) {
@@ -957,6 +965,24 @@ const themeObserver = new MutationObserver((records) => {
   scheduleEvaluate(300);
 });
 
+/**
+ * Some sites ship a dark theme for only part of their components: the page
+ * turns dark, but the header, the footer or whole sections keep white
+ * backgrounds (the screen check can miss them when the first screen is
+ * mostly pictures). Looked at once per page, over the whole document, once
+ * it has loaded. Complete dark themes measure zero here.
+ */
+function leavesBrightParts(): boolean {
+  if (partialChecked) return false;
+  partialChecked = true;
+  const t0 = __DEBUG__ ? performance.now() : 0;
+  const { share, viewports } = documentBright(undefined, { skipFixed: true });
+  if (__DEBUG__) document.documentElement.dataset.duskPartial = `${share.toFixed(3)} ${viewports.toFixed(2)}vp ${(performance.now() - t0).toFixed(1)}ms`;
+  return share >= PARTIAL_SHARE && viewports >= PARTIAL_VIEWPORTS;
+}
+const PARTIAL_SHARE = 0.02;
+const PARTIAL_VIEWPORTS = 0.25;
+
 let confirmTimer: ReturnType<typeof setTimeout> | undefined;
 /** The site's own theme should still be on: check the screen cheaply, analyse fully only if not. */
 function confirmNative(delay: number): void {
@@ -970,7 +996,10 @@ function confirmNative(delay: number): void {
         if (__DEBUG__) document.documentElement.dataset.duskConfirm = `${Math.round(performance.now())} light=${now.lightRatio.toFixed(2)} pts=${now.points} canvas=${now.canvas} seen=${now.canvasSeen.toFixed(2)}`;
         // Too little to see (a consent wall covers the page): no reason to doubt.
         if (now.points >= NATIVE_MIN_POINTS && !looksNativeDark(now)) scheduleEvaluate(0);
-        else schedulePatch();
+        else if (document.readyState === 'complete' && leavesBrightParts()) {
+          nativePartial = true;
+          scheduleEvaluate(0);
+        } else schedulePatch();
       }),
     delay,
   );
@@ -1012,7 +1041,17 @@ document.addEventListener(
   'load',
   (e) => {
     if (e.target instanceof HTMLLinkElement) scheduleSync(scopeOf(e.target));
-    else if (e.target instanceof HTMLImageElement && mode === 'transform') images.enqueue(e.target);
+    else if (e.target instanceof HTMLImageElement && mode === 'transform') {
+      images.enqueue(e.target);
+      contrast.pictureArrived(e.target);
+    }
+  },
+  true,
+);
+document.addEventListener(
+  'loadeddata',
+  (e) => {
+    if (e.target instanceof HTMLVideoElement && mode === 'transform') contrast.pictureArrived(e.target);
   },
   true,
 );
@@ -1168,6 +1207,7 @@ async function init(): Promise<void> {
   // touching anything Dusk watches (a framework re-rendering with its
   // stored light theme): a quick look at the screen catches that.
   const recheck = () => {
+    if (mode === 'transform') contrast.revisitPictures();
     if (unsettled) evaluate();
     else if (mode === 'native') {
       // Looked a moment ago (a remembered theme confirmed while loading): only patch late bars.
