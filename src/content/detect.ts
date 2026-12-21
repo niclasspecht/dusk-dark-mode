@@ -276,6 +276,8 @@ export function documentBrightShare(originalBackground?: (el: Element) => string
  */
 export function brightBars(): HTMLElement[] {
   const found = new Set<HTMLElement>();
+  // Neighbouring points mostly land on the same elements: each is judged once.
+  const seen = new Set<Element>();
   const w = innerWidth;
   const h = innerHeight;
   // Rows 20 px apart, so thin bars can't slip between them, over the upper
@@ -286,7 +288,8 @@ export function brightBars(): HTMLElement[] {
     for (const x of [w * 0.25, w * 0.5, w * 0.75]) {
       let el = document.elementFromPoint(x, y);
       for (let depth = 0; el && depth < 6; depth++, el = el.parentElement) {
-        if (MEDIA_TAGS.has(el.tagName) || el === document.body || el === document.documentElement) break;
+        if (MEDIA_TAGS.has(el.tagName) || el === document.body || el === document.documentElement || seen.has(el)) break;
+        seen.add(el);
         const c = parseColor(getComputedStyle(el).backgroundColor);
         if (!c || c.a < OPAQUE) continue;
         if (c.l >= 0.88 && c.c < 0.05 && el instanceof HTMLElement) {

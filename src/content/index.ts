@@ -1,6 +1,6 @@
 import { formatColor } from '../color/convert.ts';
 import { createContext, rewriteValue, type RewriteContext } from '../color/value.ts';
-import { CSS_CHANGE_EVENT, SHADOW_EVENT } from '../shared/events.ts';
+import { CSS_CHANGE_EVENT, SHADOW_EVENT, SHADOW_FLUSH_EVENT } from '../shared/events.ts';
 import type { ActiveMode, Message, PageStatus, StatusReason } from '../shared/messages.ts';
 import {
   buildPalette,
@@ -312,6 +312,7 @@ function apply(next: ActiveMode, switchKey: string | null = null): void {
     } else if (next !== prev) contrast.reset(roots());
   }
   observer.takeRecords();
+  updateObserving();
 }
 
 function refreshPalette(): void {
@@ -703,12 +704,12 @@ function evaluateNow(): void {
       return;
     }
     if (mode === 'native') {
-      const now = sampleViewport(undefined, { brand: false, coarse: true });
-      lastLook = performance.now();
-      if (looksNativeDark(now)) {
-        unsettled = false;
-        return;
-      }
+      // Looking now, mid-load, would force an extra style and layout pass:
+      // one look once the page has loaded confirms the theme (and falls
+      // back to the full analysis if it doesn't hold).
+      unsettled = false;
+      if (document.readyState === 'complete') confirmNative(0);
+      return;
     }
     trustSaved = false;
   }
@@ -810,8 +811,23 @@ const OBSERVE: MutationObserverInit = {
 const isStyleNode = (n: Node): n is HTMLStyleElement | HTMLLinkElement =>
   n instanceof HTMLStyleElement || (n instanceof HTMLLinkElement && /\bstylesheet\b/i.test(n.rel));
 
+const moStats = { calls: 0, records: 0, attrs: 0, added: 0, ms: 0 };
 const observer = new MutationObserver((records) => {
+  const t0 = __DEBUG__ ? performance.now() : 0;
+  if (__DEBUG__) {
+    moStats.calls++;
+    moStats.records += records.length;
+    for (const r of records) {
+      if (r.type === 'attributes') moStats.attrs++;
+      else moStats.added += r.addedNodes.length;
+    }
+    queueMicrotask(() => {
+      moStats.ms += performance.now() - t0;
+      document.documentElement.dataset.duskMo = JSON.stringify(moStats, (_k, v) => (typeof v === 'number' ? Math.round(v) : v));
+    });
+  }
   const changed = new Set<Scope>();
+  let inserted = false;
   const active = mode !== 'off';
   const transform = mode === 'transform';
   // While a page streams in, the parser adds a parent and then its children:
@@ -829,11 +845,9 @@ const observer = new MutationObserver((records) => {
           watchThemeSwitches();
         }
         if (isStyleNode(n)) changed.add(scopeOf(n));
+        inserted = true;
         if (n.parentNode && added.has(n.parentNode)) continue;
         if (n.querySelector('style,link[rel~="stylesheet" i]')) changed.add(scopeOf(n));
-        // Shadow roots made by scripts are reported by the page hook;
-        // declarative ones from the parser are collected once it's done.
-        if (active && document.readyState !== 'loading' && n.firstElementChild) findShadows(n);
         if (transform) {
           timed('inline', () => inline.processTree(n));
           images.scan(n);
@@ -849,11 +863,61 @@ const observer = new MutationObserver((records) => {
     }
   }
   // Drop the records our own inline rewrites just produced.
+  // Shadow roots made by scripts are reported by the page hook, also those
+  // attached before their host was inserted (now); declarative ones from
+  // the parser are collected once it's done.
+  if (inserted && active) document.dispatchEvent(new CustomEvent(SHADOW_FLUSH_EVENT));
   if (transform) observer.takeRecords();
   for (const scope of changed) scheduleSync(scope);
 });
 
-observer.observe(document, OBSERVE);
+// While the parser streams a page in, every element is a mutation record
+// (tens of thousands on a news front page). Only the synthesized theme needs
+// to see each of them before it paints (inline styles, a first visit's
+// stylesheet prefetch). Under a site's own dark theme, or with Dusk off, new
+// stylesheets are noticed once per frame instead, and the rest is looked at
+// in one pass when the document is complete.
+const LEAN: MutationObserverInit = { subtree: true, attributes: true, attributeFilter: ['media', 'disabled', 'rel'] };
+let lean = false;
+let sheetCount = -1;
+let bodySeen = false;
+
+function updateObserving(): void {
+  const wantLean = document.readyState === 'loading' && mode !== 'transform' && !firstVisit;
+  if (wantLean === lean) return;
+  lean = wantLean;
+  observer.takeRecords();
+  observer.observe(document, lean ? LEAN : OBSERVE);
+  if (lean) {
+    sheetCount = -1;
+    requestAnimationFrame(pollSheets);
+    return;
+  }
+  // Catch up on what the lean phase skipped.
+  if (mode !== 'off') {
+    scheduleSync(null);
+    findShadows(document);
+    contrast.scan(document);
+  }
+}
+
+function pollSheets(): void {
+  if (!lean) return;
+  const n = document.styleSheets.length;
+  if (n !== sheetCount) {
+    sheetCount = n;
+    if (mode !== 'off') scheduleSync(docScope);
+  }
+  if (document.body && !bodySeen) {
+    bodySeen = true;
+    if (mode === 'native') rootSwitch.retarget();
+    watchThemeSwitches();
+  }
+  if (document.readyState !== 'loading') updateObserving();
+  else requestAnimationFrame(pollSheets);
+}
+
+updateObserving();
 
 /** The page switching its own theme (class="dark", data-theme=…) triggers a fresh look. */
 const THEME_WORD = /dark|light|night|theme|mode|scheme|color/i;
@@ -1070,6 +1134,7 @@ async function init(): Promise<void> {
     // loads, and decide at the very first frame instead of waiting for
     // DOMContentLoaded (most pages start painting long before that).
     firstVisit = true;
+    updateObserving();
     showProvisional();
     // Deferred scripts run after readyState turns "interactive" but before
     // DOMContentLoaded, and the page already paints meanwhile.
@@ -1082,6 +1147,7 @@ async function init(): Promise<void> {
   }
 
   const onReady = () => {
+    updateObserving();
     watchThemeSwitches();
     if (mode !== 'off') findShadows(document); // declarative shadow roots from the parser
     // Decided at the first frame on a page that already showed content:

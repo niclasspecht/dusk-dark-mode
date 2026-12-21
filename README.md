@@ -100,6 +100,7 @@ Dusk is built to be unnoticeable, also on slow machines:
 
 - **No work where none is needed.** Pages that are already dark cost one quick look at the screen. A site's own dark theme is switched on with a single class or media rule, without restyling anything.
 - **Remembered results.** On a revisit the decision is applied before the first paint and the analysis is skipped. The dark versions of the site's stylesheets are remembered too (compressed, at most 4 MB for all sites together, least recently used sites dropped first, nothing older than a week), so they aren't recomputed.
+- **Lean while loading.** While a page streams in under its own dark theme, Dusk doesn't look at every inserted element (tens of thousands on a news front page); it notices new stylesheets once per frame and catches up in one pass when the document is complete.
 - **Lazy readability pass.** Only text near the viewport is checked, in idle time slices, with all reads before any writes; the rest when you scroll to it. Under a site's own dark theme only dark text is looked at.
 - **Off the main thread.** Images are fetched, measured and recolored in the service worker, and cached for a week.
 - **Shared mirrors.** A stylesheet used by hundreds of components is processed once; styles go through `adoptedStyleSheets`, never through DOM nodes.
@@ -108,14 +109,14 @@ Measured with `node test/bench.mjs` (Chrome DevTools Protocol, extra main-thread
 
 | Page | First visit | Revisit |
 |---|---:|---:|
-| Wikipedia article (own dark theme) | +35 ms | +53 ms |
-| Hacker News | +21 ms | +18 ms |
-| Python docs | –¹ | +23 ms |
-| GitHub repository (own dark theme) | +93 ms | +40 ms |
-| BBC | +54 ms | +49 ms |
-| Spiegel (large news front page) | +131 ms | +117 ms |
+| Wikipedia article (own dark theme) | +11 ms | +29 ms |
+| Hacker News | +14 ms | +17 ms |
+| Python docs | –¹ | +21 ms |
+| GitHub repository (own dark theme) | +127 ms | +34 ms |
+| BBC | +38 ms | +53 ms |
+| Spiegel (large news front page) | +164 ms | +108 ms |
 
-¹ the page itself took only 4 ms in that run (a measurement outlier). Across all six pages a revisit costs +300 ms in total, down from +529 ms in 0.6.0; first visits went from +1019 ms to +472 ms. Single pages vary by ±20 ms between runs. The readability pass runs in idle time, after the page has loaded.
+¹ the page itself took only 4 ms in that run (a measurement outlier). Across all six pages a revisit costs +263 ms in total, down from +529 ms in 0.6.0; first visits went from +1019 ms to +486 ms. Single pages vary by ±20 ms between runs, large news pages by more. The readability pass runs in idle time, after the page has loaded.
 
 ## How it works
 

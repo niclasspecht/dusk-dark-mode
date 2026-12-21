@@ -1,4 +1,4 @@
-import { CSS_CHANGE_EVENT, SHADOW_EVENT } from '../shared/events.ts';
+import { CSS_CHANGE_EVENT, SHADOW_EVENT, SHADOW_FLUSH_EVENT } from '../shared/events.ts';
 
 /**
  * Runs in the page's own JavaScript world (not the isolated content-script
@@ -73,15 +73,34 @@ import { CSS_CHANGE_EVENT, SHADOW_EVENT } from '../shared/events.ts';
     });
   }
 
-  // Report open shadow roots. Hosts that aren't connected yet are picked up
-  // by the content script when they get inserted.
+  // Report open shadow roots. Hosts that aren't connected yet (components
+  // attach in their constructor, before they're inserted) are remembered and
+  // reported when the content script says nodes were inserted, so it never
+  // has to search inserted subtrees for them.
+  const report = (host: Element) => host.dispatchEvent(new CustomEvent(SHADOW_EVENT, { bubbles: true, composed: true }));
+  let detached: WeakRef<Element>[] = [];
   const attachShadow = Element.prototype.attachShadow;
   Element.prototype.attachShadow = function (this: Element, init: ShadowRootInit) {
     const root = attachShadow.call(this, init);
-    if (init.mode === 'open' && this.isConnected) {
+    if (init.mode === 'open') {
       const host = this;
-      queueMicrotask(() => host.dispatchEvent(new CustomEvent(SHADOW_EVENT, { bubbles: true, composed: true })));
+      if (host.isConnected) queueMicrotask(() => report(host));
+      else {
+        detached.push(new WeakRef(host));
+        if (detached.length > 4000) detached = detached.slice(-2000);
+      }
     }
     return root;
   };
+  document.addEventListener(SHADOW_FLUSH_EVENT, () => {
+    if (!detached.length) return;
+    const keep: WeakRef<Element>[] = [];
+    for (const ref of detached) {
+      const host = ref.deref();
+      if (!host) continue;
+      if (host.isConnected) report(host);
+      else keep.push(ref);
+    }
+    detached = keep;
+  });
 })();
