@@ -23,6 +23,7 @@ import { PATCH_ATTR } from './contrast.ts';
 import { parseColor } from '../color/parse.ts';
 import { findDarkOption, findToggle, selectorFor } from './toggle.ts';
 import { Scope, SheetRegistry, stats } from './sheets.ts';
+import { MirrorStore, storageKey } from './persist.ts';
 
 /**
  * Content script entry. Lifecycle:
@@ -76,6 +77,8 @@ const SWITCH_MIN_SELECTORS = 10;
 const NATIVE_MAX_LIGHT = 0.3;
 /** Sample points a native theme trial needs before its verdict counts. */
 const NATIVE_MIN_POINTS = 6;
+/** When Dusk last looked at the screen to confirm a native theme. */
+let lastLook = -Infinity;
 /** How often the page may undo our theme switch before we stop using it. */
 const MAX_SWITCH_FIGHTS = 3;
 
@@ -100,6 +103,9 @@ let ctx: RewriteContext = createContext(buildPalette(settings, anchor, brand));
 
 const getCtx = () => ctx;
 const registry = new SheetRegistry(getCtx, () => scheduleSync(null));
+// Dark stylesheets from earlier visits (top frame: ads and widgets in frames would churn it).
+const mirrorStore = isTop && host ? new MirrorStore(host) : null;
+registry.store = mirrorStore;
 /** Document-level base styles (color-scheme, page background). */
 const base = new CSSStyleSheet();
 /** Element-level fixes shared by the document and all shadow roots (links, SVG, icons, images). */
@@ -590,7 +596,7 @@ function tryNative(sample: Sample): string | null | undefined {
   if (mode !== 'native' && saved?.n === tried) return undefined;
   // Already in the site's dark theme: just confirm it still looks dark.
   if (mode === 'native' && candidates.includes(rootSwitch.key)) {
-    const now = sampleViewport();
+    const now = sampleViewport(undefined, { brand: false, coarse: true });
     if (looksNativeDark(now)) return rootSwitch.key;
   }
 
@@ -600,7 +606,7 @@ function tryNative(sample: Sample): string | null | undefined {
     let theme: string | null | undefined;
     for (const candidate of candidates) {
       apply('native', candidate);
-      const trial = sampleViewport();
+      const trial = sampleViewport(undefined, { brand: false });
       if (__DEBUG__) {
         const log = JSON.parse(document.documentElement.dataset.duskTrials ?? '[]');
         log.push({ candidate, light: trial.lightRatio, themes: docScope.classThemes(), weight });
@@ -697,7 +703,8 @@ function evaluateNow(): void {
       return;
     }
     if (mode === 'native') {
-      const now = sampleViewport();
+      const now = sampleViewport(undefined, { brand: false, coarse: true });
+      lastLook = performance.now();
       if (looksNativeDark(now)) {
         unsettled = false;
         return;
@@ -807,6 +814,10 @@ const observer = new MutationObserver((records) => {
   const changed = new Set<Scope>();
   const active = mode !== 'off';
   const transform = mode === 'transform';
+  // While a page streams in, the parser adds a parent and then its children:
+  // all in one batch. Work on the topmost of them covers the rest.
+  const added = new Set<Node>();
+  if (records.length > 1) for (const r of records) for (const n of r.addedNodes) added.add(n);
   for (const r of records) {
     if (r.type === 'childList') {
       if (r.target instanceof HTMLStyleElement) changed.add(scopeOf(r.target));
@@ -817,7 +828,9 @@ const observer = new MutationObserver((records) => {
           if (mode === 'native') rootSwitch.retarget();
           watchThemeSwitches();
         }
-        if (isStyleNode(n) || n.querySelector('style,link[rel~="stylesheet" i]')) changed.add(scopeOf(n));
+        if (isStyleNode(n)) changed.add(scopeOf(n));
+        if (n.parentNode && added.has(n.parentNode)) continue;
+        if (n.querySelector('style,link[rel~="stylesheet" i]')) changed.add(scopeOf(n));
         // Shadow roots made by scripts are reported by the page hook;
         // declarative ones from the parser are collected once it's done.
         if (active && document.readyState !== 'loading' && n.firstElementChild) findShadows(n);
@@ -888,7 +901,8 @@ function confirmNative(delay: number): void {
     () =>
       idle(() => {
         if (mode !== 'native') return;
-        const now = sampleViewport();
+        const now = sampleViewport(undefined, { brand: false, coarse: true });
+        lastLook = performance.now();
         if (__DEBUG__) document.documentElement.dataset.duskConfirm = `${Math.round(performance.now())} light=${now.lightRatio.toFixed(2)} pts=${now.points} canvas=${now.canvas} seen=${now.canvasSeen.toFixed(2)}`;
         // Too little to see (a consent wall covers the page): no reason to doubt.
         if (now.points >= NATIVE_MIN_POINTS && !looksNativeDark(now)) scheduleEvaluate(0);
@@ -1016,9 +1030,13 @@ watchThemeSwitches();
 
 async function init(): Promise<void> {
   const keys = cacheKey ? ['settings', cacheKey] : ['settings'];
+  if (mirrorStore) keys.push(storageKey(host!));
   let data: Record<string, unknown> = {};
   try {
     data = await chrome.storage.local.get(keys);
+    // A few milliseconds, while the page is held back anyway: the first
+    // mirrors can come from it.
+    if (mirrorStore) await mirrorStore.load(data[storageKey(host!)]);
   } catch {
     /* extension context gone (reloaded): run with defaults */
   } finally {
@@ -1085,11 +1103,17 @@ async function init(): Promise<void> {
   // stored light theme): a quick look at the screen catches that.
   const recheck = () => {
     if (unsettled) evaluate();
-    else if (mode === 'native') confirmNative(0); // also patches bars that only appeared while loading
+    else if (mode === 'native') {
+      // Looked a moment ago (a remembered theme confirmed while loading): only patch late bars.
+      if (performance.now() - lastLook < 2000) schedulePatch();
+      else confirmNative(0); // also patches bars that only appeared while loading
+    }
   };
   const onLoad = () => {
     recheck();
     setTimeout(recheck, 4000);
+    // Remember the dark stylesheets for the next visit, when the page is quiet.
+    if (mirrorStore) setTimeout(() => idle(() => mode !== 'off' && void mirrorStore.save().catch(() => {})), 5000);
   };
   if (document.readyState !== 'complete') addEventListener('load', onLoad, { once: true });
   else onLoad();

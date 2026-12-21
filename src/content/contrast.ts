@@ -28,7 +28,7 @@ export const INK_ATTR = 'data-dusk-ink';
 export const PATCH_ATTR = 'data-dusk-patch';
 
 /** Debug counters (read by the debug build only). */
-export const contrastStats = { contrastMs: 0, checks: 0 };
+export const contrastStats = { contrastMs: 0, checks: 0, far: 0, nearCalls: 0, zero: 0 };
 export const BUTTON_ATTR = 'data-dusk-btn';
 /** Inline custom property with the lifted color of a dark colored button. */
 const LIFT_VAR = '--dk-btn';
@@ -123,8 +123,20 @@ export class ContrastFixer {
   private surfaces = new WeakMap<Element, Surface | null>();
   /** Text nodes already looked at. */
   private done = new WeakSet<Text>();
-  /** Large images inside an element (to find text drawn over pictures). */
-  private images = new WeakMap<Element, DOMRect[]>();
+  /** Large pictures on the page, measured once per slice (see overImage). */
+  private imageRects: { el: Element; r: DOMRect }[] | null = null;
+  /**
+   * Marks are written after each slice, not between reads: every write
+   * would make the next style read recalculate the page's styles.
+   */
+  private writes: (() => void)[] = [];
+
+  private flush(): void {
+    const w = this.writes;
+    if (!w.length) return;
+    this.writes = [];
+    for (const f of w) f();
+  }
   /** Text over images, waiting for its original color (see readOriginal). */
   private overImages: Element[] = [];
   /**
@@ -148,7 +160,7 @@ export class ContrastFixer {
       // Memoized surfaces are only trusted within one slice: components
       // hydrate and pages restyle in between.
       this.surfaces = new WeakMap();
-      this.images = new WeakMap();
+      this.imageRects = null;
       this.veils = new WeakMap();
       this.inBand = new WeakSet();
       const end = performance.now() + Math.max(SLICE_MS, deadline?.timeRemaining() ?? 0);
@@ -171,6 +183,7 @@ export class ContrastFixer {
           break;
         }
       }
+      this.flush();
       // Reading original colors costs a style recalc with Dusk off and on
       // again: do it once at the end of a scan, not per slice.
       if (this.overImages.length && (!this.pending.size || this.overImages.length >= 200)) this.fixOverImages();
@@ -228,6 +241,7 @@ export class ContrastFixer {
     this.checked = new WeakSet();
     this.far = [];
     this.farSet = new WeakSet();
+    this.writes = [];
     for (const root of roots) {
       root.querySelectorAll(`[${INK_ATTR}],[${BUTTON_ATTR}]`).forEach(unmark);
       this.scan(root);
@@ -242,6 +256,7 @@ export class ContrastFixer {
     this.checked = new WeakSet();
     this.far = [];
     this.farSet = new WeakSet();
+    this.writes = [];
     for (const root of roots) {
       root.querySelectorAll(`[${INK_ATTR}],[${BUTTON_ATTR}]`).forEach(unmark);
     }
@@ -261,11 +276,16 @@ export class ContrastFixer {
         const el = n as Element;
         if (SKIP_TAGS.has(el.tagName) || this.farSet.has(el)) return NodeFilter.FILTER_REJECT;
         const parent = el.parentNode;
-        if (parent && inBand.has(parent as Element)) {
-          inBand.add(el);
-          return NodeFilter.FILTER_SKIP;
+        const near = (parent && inBand.has(parent as Element)) || this.near(el);
+        if (!near) return NodeFilter.FILTER_REJECT;
+        if (parent && inBand.has(parent as Element)) inBand.add(el);
+        // Icons drawn in the text color (a magnifier on a yellow search
+        // button) need the same care as text. Their insides need nothing.
+        if (el.tagName === 'svg') {
+          this.checkIcon(el);
+          return NodeFilter.FILTER_REJECT;
         }
-        return this.near(el) ? NodeFilter.FILTER_SKIP : NodeFilter.FILTER_REJECT;
+        return NodeFilter.FILTER_SKIP;
       },
     });
     let count = 0;
@@ -300,6 +320,11 @@ export class ContrastFixer {
 
   private near(el: Element): boolean {
     const r = el.getBoundingClientRect();
+    if (__DEBUG__) {
+      contrastStats.nearCalls++;
+      if (r.width === 0 && r.height === 0) contrastStats.zero++;
+      contrastStats.far = this.far.length;
+    }
     // Hidden (menus, tabs) or display:contents: no position to wait for.
     if (r.width === 0 && r.height === 0) return true;
     const top = -innerHeight;
@@ -355,9 +380,30 @@ export class ContrastFixer {
     this.far = keep;
   }
 
-  private check(el: Element): void {
+  private checkIcon(svg: Element): void {
+    if (this.checked.has(svg)) return;
+    this.checked.add(svg);
+    const parent = flatParent(svg);
+    if (!parent) return;
+    const cs = getComputedStyle(svg);
+    // Only icons painted with currentColor follow an ink change; small ones only (not illustrations).
+    if (cs.fill !== cs.color && cs.stroke !== cs.color) return;
+    const r = svg.getBoundingClientRect();
+    if (!r.width || r.width > 64 || r.height > 64) return;
+    this.check(svg, parent);
+  }
+
+  private check(el: Element, from: Element = el): void {
     if (__DEBUG__) contrastStats.checks++;
-    const surface = this.surfaceOf(el);
+    // Under a site's own dark theme only dark text can have been forgotten
+    // (it was drawn for the light design): light text needs no look at all.
+    let early: CSSStyleDeclaration | undefined;
+    if (!this.buttons) {
+      early = getComputedStyle(el);
+      const fg = parseColor(early.color);
+      if (!fg || fg.a === 0 || fg.l >= 0.6) return;
+    }
+    const surface = this.surfaceOf(from);
     // On a picture (background image, or an <img> under the text) the page
     // chose its text color for that picture: restore light vs dark from the original.
     if (!surface || (surface.plain && this.overImage(el, surface.el))) {
@@ -370,10 +416,10 @@ export class ContrastFixer {
     // dialogs) keep dark text on the now dark surfaces.
     if (surface.plain && this.buttons) {
       // Marked against a surface that has since been themed (a late stylesheet).
-      if (el.hasAttribute(INK_ATTR)) el.removeAttribute(INK_ATTR);
+      if (el.hasAttribute(INK_ATTR)) this.writes.push(() => el.removeAttribute(INK_ATTR));
       return;
     }
-    const cs = getComputedStyle(el);
+    const cs = early ?? getComputedStyle(el);
     const fg = parseColor(cs.color);
     if (!fg || fg.a === 0) return;
     const text = over(fg, surface.color);
@@ -392,32 +438,37 @@ export class ContrastFixer {
     if (ratio >= needed) return;
     const k = inks(this.getPalette());
     const ink = contrast(k.light, surface.color) >= contrast(k.dark, surface.color) ? 'light' : 'dark';
-    el.setAttribute(INK_ATTR, ink);
-    if (__DEBUG__) el.setAttribute('data-dusk-inkwhy', `${Math.round(performance.now())} ${surface.el.tagName}.${surface.el.className} ${formatColor(surface.color)} fg=${cs.color} r=${ratio.toFixed(2)}`);
+    if (el.getAttribute(INK_ATTR) !== ink) this.writes.push(() => el.setAttribute(INK_ATTR, ink));
+    if (__DEBUG__) {
+      const why = `${Math.round(performance.now())} ${surface.el.tagName}.${surface.el.className} ${formatColor(surface.color)} fg=${cs.color} r=${ratio.toFixed(2)}`;
+      this.writes.push(() => el.setAttribute('data-dusk-inkwhy', why));
+    }
   }
 
   /** Is an image painted under this element's text (between it and its surface)? */
   private overImage(el: Element, surfaceEl: Element): boolean {
-    let rect: DOMRect | null = null;
+    // All large pictures are measured once per slice (instead of searching
+    // every ancestor's subtree); only text whose center lies on one of them
+    // looks further.
+    if (!this.imageRects) {
+      this.imageRects = [];
+      const pics = [...Array.from(document.images), ...Array.from(document.getElementsByTagName('video'))];
+      for (let i = 0; i < pics.length && this.imageRects.length < 400; i++) {
+        const r = pics[i].getBoundingClientRect();
+        if (r.width * r.height >= 4000 && r.bottom > -innerHeight && r.top < innerHeight * 3) this.imageRects.push({ el: pics[i], r });
+      }
+    }
+    if (!this.imageRects.length) return false;
+    const rect = el.getBoundingClientRect();
+    const x = rect.left + rect.width / 2;
+    const y = rect.top + rect.height / 2;
+    const under = this.imageRects.filter(({ r }) => x >= r.left && x <= r.right && y >= r.top && y <= r.bottom);
+    if (!under.length) return false;
     let cur = flatParent(el);
     // Up to and including the surface: a hero video often sits right inside the tile behind the text.
     for (let depth = 0; cur && depth < 8; depth++, cur = cur === surfaceEl ? null : flatParent(cur)) {
-      let imgs = this.images.get(cur);
-      if (!imgs) {
-        imgs = [];
-        const found = cur.querySelectorAll('img, video, picture > source + img');
-        for (let i = 0; i < found.length && i < 6; i++) {
-          const r = found[i].getBoundingClientRect();
-          if (r.width * r.height >= 4000) imgs.push(r);
-        }
-        this.images.set(cur, imgs);
-      }
-      if (imgs.length) {
-        rect ??= el.getBoundingClientRect();
-        const x = rect.left + rect.width / 2;
-        const y = rect.top + rect.height / 2;
-        if (imgs.some((r) => x >= r.left && x <= r.right && y >= r.top && y <= r.bottom)) return true;
-      }
+      const c = cur;
+      if (under.some(({ el: img }) => c.contains(img))) return true;
       // A mostly opaque veil (frosted caption bars on teaser photos) hides
       // whatever picture lies further back: the text sits on the veil.
       if (this.isVeil(cur)) return false;
@@ -517,13 +568,16 @@ export class ContrastFixer {
     let color = c;
     if (this.buttons && this.isButtonLike(el, cs)) {
       if (this.isDarkButton(c, p) && this.standsOut(el, c)) {
-        el.setAttribute(BUTTON_ATTR, '');
+        this.writes.push(() => el.setAttribute(BUTTON_ATTR, ''));
         color = inks(p).button;
       } else if (this.isDarkColored(c) && this.blendsIn(el, c)) {
         // A navy or bordeaux button: too close to the dark page. Lift it, keeping its hue.
         color = { l: LIFT_L, c: Math.max(c.c, 0.08), h: c.h, a: 1 };
-        (el as HTMLElement).style?.setProperty(LIFT_VAR, formatColor(color));
-        el.setAttribute(BUTTON_ATTR, 'lift');
+        const lift = formatColor(color);
+        this.writes.push(() => {
+          (el as HTMLElement).style?.setProperty(LIFT_VAR, lift);
+          el.setAttribute(BUTTON_ATTR, 'lift');
+        });
       }
     }
     // A bar Dusk darkened inside a site's own dark theme: its text was never mapped, check it.

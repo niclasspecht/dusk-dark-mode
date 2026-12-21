@@ -35,8 +35,8 @@ const MEDIUM = 0.66;
 export function brightness(l: number): number {
   return l >= BRIGHT ? 1 : l <= MEDIUM ? 0 : (l - MEDIUM) / (BRIGHT - MEDIUM);
 }
-const COLS = 7;
-const ROWS = 6;
+const GRID_COLS = 7;
+const GRID_ROWS = 6;
 
 type Hit = { l: number } | 'media' | null;
 
@@ -98,7 +98,16 @@ function dominant(bright: number[], canvas: number | null): number {
  * @param originalBackground returns an element's background color from
  *   before Dusk touched its inline style, so analysis sees the page's own colors.
  */
-export function sampleViewport(originalBackground?: (el: Element) => string | null): Sample {
+export interface SampleOptions {
+  /** Also find the site's brand hue (80 style reads): only the full analysis needs it. */
+  brand?: boolean;
+  /** A 4×3 grid instead of 7×6: enough to confirm a known state. */
+  coarse?: boolean;
+}
+
+export function sampleViewport(originalBackground?: (el: Element) => string | null, opts: SampleOptions = {}): Sample {
+  const COLS = opts.coarse ? 4 : GRID_COLS;
+  const ROWS = opts.coarse ? 3 : GRID_ROWS;
   const width = innerWidth;
   const height = innerHeight;
   const memo = new Map<Element, Hit>();
@@ -172,7 +181,7 @@ export function sampleViewport(originalBackground?: (el: Element) => string | nu
   const total = COLS * ROWS;
   return {
     canvas,
-    brandHue: brandHue(),
+    brandHue: opts.brand === false ? null : brandHue(),
     lightRatio: values.length ? values.reduce((sum, l) => sum + brightness(l), 0) / values.length : 0,
     anchor: dominant(bright, canvas),
     points: values.length,

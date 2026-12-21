@@ -1,6 +1,7 @@
 import type { RewriteContext } from '../color/value.ts';
 import type { FetchCssResponse, Message } from '../shared/messages.ts';
 import { mirrorSheet, type DeclResult, type SheetMirror } from './mirror.ts';
+import { hash, type MirrorStore } from './persist.ts';
 
 /**
  * Keeps one constructed "mirror" sheet per page stylesheet and adopts the
@@ -35,9 +36,18 @@ interface Entry {
 }
 
 /** Debug counters (read by the debug build only). */
-export const stats = { computes: 0, computeMs: 0 };
+export const stats = { computes: 0, computeMs: 0, hits: 0 };
+
+declare const __DEBUG__: boolean;
 
 const EMPTY: SheetMirror = { transform: '', native: '', nativeWeight: 0, full: true, classThemes: {}, maskIcons: [], imageIcons: [] };
+
+/** A cheap fingerprint of one rule (cssText would serialize a whole @layer). */
+function ruleShape(r: CSSRule): string {
+  if (r instanceof CSSStyleRule) return `${r.selectorText.length}:${r.style.length}`;
+  if ('cssRules' in r) return `g${(r as CSSGroupingRule).cssRules.length}`;
+  return `${r.type}`;
+}
 
 export class SheetRegistry {
   private entries = new WeakMap<CSSStyleSheet, Entry>();
@@ -50,6 +60,43 @@ export class SheetRegistry {
   private shared = new Map<string, Entry>();
   private unshared = new WeakSet<CSSStyleSheet>();
   mode: SheetMode | null = null;
+  /** Mirrors remembered from earlier visits (top frame only). */
+  store: MirrorStore | null = null;
+  /** Sheets changed through the CSSOM (CSS-in-JS): their text says nothing. */
+  private mutated = new WeakSet<CSSStyleSheet>();
+  private paletteKeyFor: { ctx: RewriteContext; key: string } | null = null;
+
+  private paletteKey(): string {
+    const ctx = this.getCtx();
+    if (this.paletteKeyFor?.ctx !== ctx) {
+      const p = ctx.palette;
+      this.paletteKeyFor = { ctx, key: [p.base, p.text, p.hue, p.tint, p.anchor].map((v) => v.toFixed(4)).join(',') };
+    }
+    return this.paletteKeyFor.key;
+  }
+
+  /**
+   * What a sheet's mirror depends on, or null if it can't be told cheaply.
+   */
+  private persistKey(src: Source, rules: CSSRuleList): string | null {
+    const sheet = src.sheet;
+    const n = rules.length;
+    // Rule count says little: one @layer or @media rule can hold a whole framework.
+    if (!n || this.mutated.has(sheet)) return null;
+    const owner = sheet.ownerNode;
+    let id: string | null;
+    if (owner instanceof HTMLStyleElement) {
+      const text = owner.textContent ?? '';
+      // Rules added by scripts aren't in the text.
+      if (text.length < n * 8 || text.length > 3_000_000) return null;
+      id = `s${text.length}:${hash(text)}`;
+    } else {
+      id = this.base.get(sheet) ?? sheet.href;
+    }
+    if (!id) return null;
+    // Same address, new file (a deploy): the size and the ends of the sheet tell.
+    return `${id}|${n}|${ruleShape(rules[0])}.${ruleShape(rules[n - 1])}|${src.wrappers.join(';')}`;
+  }
 
   private getCtx: () => RewriteContext;
   private onAsyncUpdate: () => void;
@@ -96,7 +143,10 @@ export class SheetRegistry {
 
   /** A sheet changed; null = some sheet changed, we don't know which. */
   markDirty(sheet: CSSStyleSheet | null): void {
-    if (sheet) this.dirty.add(sheet);
+    if (sheet) {
+      this.dirty.add(sheet);
+      this.mutated.add(sheet);
+    }
     else this.generation++;
   }
 
@@ -241,11 +291,26 @@ export class SheetRegistry {
       entry.ruleCount = rules?.length ?? -1;
       if (!rules) entry.data = EMPTY;
       else {
-        const t = performance.now();
-        // Until a synthesized theme is actually needed, only collect the page's own dark theme.
-        entry.data = mirrorSheet(rules, this.getCtx(), this.cache, src.wrappers, this.mode !== 'transform');
-        stats.computeMs += performance.now() - t;
-        stats.computes++;
+        const full = this.mode === 'transform';
+        const key = this.store ? this.persistKey(src, rules) : null;
+        const hit = key ? this.store!.get(key, this.paletteKey(), full) : null;
+        if (hit) {
+          entry.data = hit;
+          if (__DEBUG__) stats.hits++;
+        } else {
+          const t = performance.now();
+          // Until a synthesized theme is actually needed, only collect the page's own dark theme.
+          entry.data = mirrorSheet(rules, this.getCtx(), this.cache, src.wrappers, !full);
+          stats.computeMs += performance.now() - t;
+          stats.computes++;
+          if (__DEBUG__) {
+            const owner = src.sheet.ownerNode;
+            const why = key ? 'miss' : !rules.length ? 'empty' : this.mutated.has(src.sheet) ? 'mutated' : owner instanceof HTMLStyleElement ? 'style' : 'nohref';
+            const ms = performance.now() - t;
+            if (ms > 0.5) document.documentElement.dataset.duskMiss = (document.documentElement.dataset.duskMiss ?? '') + ` ${why}:${rules.length}:${ms.toFixed(1)}:${(src.sheet.href ?? owner?.nodeName ?? 'adopted').slice(-30)}`;
+          }
+          if (key) this.store!.put(key, entry.data, this.paletteKey());
+        }
       }
     }
     if (this.mode) {

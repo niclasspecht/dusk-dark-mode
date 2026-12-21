@@ -14,7 +14,7 @@ It switches on a site's own dark theme when there is one, and paints a calm, nat
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue" alt="MIT license"></a>
 </p>
 
-<p align="center"><img src="docs/screenshots/w3c.png" alt="w3.org without and with Dusk"></p>
+<p align="center"><img src="docs/screenshots/w3c.jpg" alt="w3.org: left half without Dusk, right half with Dusk"></p>
 
 ---
 
@@ -29,22 +29,32 @@ Most dark mode extensions darken *everything*: pages that are already dark get m
 - **Logos, icons and formulas stay visible.** Logos drawn on their own plate (a yellow square with a dark mark) stay exactly as designed. Black wordmarks, line icons (including CSS mask icons and SVG sprites) and math formulas are recolored: dark ink becomes light, brand colors keep their hue. Dark product photos cut out on a transparent background get a light tile instead of vanishing on the dark page. Badge logos that bring their own contrast (white lettering on a red or black plate) stay exactly as they are. Photos and colorful images are left alone.
 - **Works with web components.** Styles inside open shadow roots (Lit, Shoelace, …) are themed too.
 - **No white flash.** On a first visit, the loading page is painted dark and Dusk decides at the very first frame instead of waiting for the page to finish. Stylesheets from other domains are fetched as soon as they appear, in parallel with the page. Dusk remembers each site's result and applies it before the first paint on the next visit.
-- **Lightweight.** ~75 KB content script, no frameworks, no DOM injection (styles go through `adoptedStyleSheets`), work only happens when the page changes. See [Performance](#performance).
+- **Lightweight.** ~80 KB content script, no frameworks, no DOM injection (styles go through `adoptedStyleSheets`), work only happens when the page changes. See [Performance](#performance).
 
 ## Screenshots
 
-All taken on a first visit, with no per-site configuration.
+Each picture is one page: the left half without Dusk, the right half with it. All taken on a first visit, with no per-site configuration.
 
-| | |
-|---|---|
-| **Python docs** – synthesized theme, code and links keep their colors | **arXiv** – dense text pages stay crisp |
-| <img src="docs/screenshots/pydocs.png" alt="docs.python.org without and with Dusk"> | <img src="docs/screenshots/arxiv.png" alt="arxiv.org without and with Dusk"> |
-| **MDN** – the site's own dark theme, switched on by Dusk | **Wikipedia (ja)** – the site's own dark theme, any language |
-| <img src="docs/screenshots/mdn.png" alt="MDN without and with Dusk"> | <img src="docs/screenshots/wikija.png" alt="Japanese Wikipedia without and with Dusk"> |
-| **web.de** – brand colors and logo plate kept, photos untouched | **Naver** – a busy portal, icons and brand colors intact |
-| <img src="docs/screenshots/webde.png" alt="web.de without and with Dusk"> | <img src="docs/screenshots/naver.png" alt="naver.com without and with Dusk"> |
-| **Craigslist** – a classic page, links readable | **Hacker News** – the orange bar stays orange |
-| <img src="docs/screenshots/craigslist.png" alt="craigslist without and with Dusk"> | <img src="docs/screenshots/hn.png" alt="Hacker News without and with Dusk"> |
+**Python docs** – a synthesized theme; code blocks, links and the sidebar keep their roles
+![docs.python.org without and with Dusk](docs/screenshots/pydocs.jpg)
+
+**MDN** – the site's own dark theme, switched on by Dusk
+![MDN without and with Dusk](docs/screenshots/mdn.jpg)
+
+**Wikipedia** – the site's own dark theme; photos and diagrams stay untouched
+![Wikipedia without and with Dusk](docs/screenshots/wiki.jpg)
+
+**web.de** – brand yellow and logo kept, the magnifier stays dark on its yellow button
+![web.de without and with Dusk](docs/screenshots/webde.jpg)
+
+**GOV.UK** – the blue hero and green buttons keep their colors
+![GOV.UK without and with Dusk](docs/screenshots/govuk.jpg)
+
+**Hacker News** – the orange bar stays orange
+![Hacker News without and with Dusk](docs/screenshots/hn.jpg)
+
+**arXiv** – dense text pages stay crisp
+![arXiv without and with Dusk](docs/screenshots/arxiv.jpg)
 
 ## Install
 
@@ -89,8 +99,8 @@ Click the toolbar icon to:
 Dusk is built to be unnoticeable, also on slow machines:
 
 - **No work where none is needed.** Pages that are already dark cost one quick look at the screen. A site's own dark theme is switched on with a single class or media rule, without restyling anything.
-- **Remembered decisions.** On a revisit the result is applied before the first paint and the analysis is skipped.
-- **Lazy readability pass.** Only text near the viewport is checked, in idle time slices; the rest when you scroll to it.
+- **Remembered results.** On a revisit the decision is applied before the first paint and the analysis is skipped. The dark versions of the site's stylesheets are remembered too (compressed, at most 4 MB for all sites together, least recently used sites dropped first, nothing older than a week), so they aren't recomputed.
+- **Lazy readability pass.** Only text near the viewport is checked, in idle time slices, with all reads before any writes; the rest when you scroll to it. Under a site's own dark theme only dark text is looked at.
 - **Off the main thread.** Images are fetched, measured and recolored in the service worker, and cached for a week.
 - **Shared mirrors.** A stylesheet used by hundreds of components is processed once; styles go through `adoptedStyleSheets`, never through DOM nodes.
 
@@ -98,14 +108,14 @@ Measured with `node test/bench.mjs` (Chrome DevTools Protocol, extra main-thread
 
 | Page | First visit | Revisit |
 |---|---:|---:|
-| Wikipedia article (own dark theme) | +26 ms | +59 ms |
-| Hacker News | +27 ms | +18 ms |
-| Python docs | +1 ms¹ | +66 ms |
-| GitHub repository (own dark theme) | +87 ms | +124 ms |
-| BBC | +38 ms | +71 ms |
-| Spiegel (large news front page) | +366 ms | +167 ms |
+| Wikipedia article (own dark theme) | +35 ms | +53 ms |
+| Hacker News | +21 ms | +18 ms |
+| Python docs | –¹ | +23 ms |
+| GitHub repository (own dark theme) | +93 ms | +40 ms |
+| BBC | +54 ms | +49 ms |
+| Spiegel (large news front page) | +131 ms | +117 ms |
 
-¹ the page itself took only 4 ms in that run (a measurement outlier). Stylesheet mirroring runs as styles arrive; the readability pass runs in idle time after loading. Compared with 0.6.0, the first-visit overhead across these pages went down from +1019 ms to +545 ms. There is still room to improve, especially on very large pages.
+¹ the page itself took only 4 ms in that run (a measurement outlier). Across all six pages a revisit costs +300 ms in total, down from +529 ms in 0.6.0; first visits went from +1019 ms to +472 ms. Single pages vary by ±20 ms between runs. The readability pass runs in idle time, after the page has loaded.
 
 ## How it works
 
@@ -114,7 +124,7 @@ Measured with `node test/bench.mjs` (Chrome DevTools Protocol, extra main-thread
 3. **Synthesized dark theme.** Otherwise, every stylesheet gets a *mirror*: same selectors, same cascade (media queries, layers, `!important`), transformed colors. Each color is mapped by its role — background, text, border, shadow — because the same light gray must become a dark surface as a background but stay light as text. Design tokens (CSS custom properties) get role-specific copies, so `--gray-900` can be light text in one place and a dark footer in another. Channel triplets used by Bootstrap, Tailwind and shadcn/ui (`255, 255, 255`, `0 0% 100%`) and Tailwind's variable opacity (`rgb(255 255 255 / var(--tw-bg-opacity))`) are handled too.
 4. **Keeping up.** A `MutationObserver` handles new styles, inline styles and legacy color attributes; a tiny main-world hook catches CSS-in-JS libraries that add rules via `insertRule()` and reports new shadow roots. Cross-origin stylesheets, whose rules a page can't read, are fetched by the extension and mirrored the same way. Mirrors are shared, so a stylesheet used by hundreds of components is processed once.
 5. **Readability pass.** At idle time, in small slices, Dusk walks the text near the viewport, finds the surface behind each piece of text (following slots into web components) and checks the contrast. Parts of the page far below are skipped in one step and looked at when you scroll there, so a long article costs no more than its first screens. Text directly on the page background is skipped quickly, since the color mapping already guarantees contrast there. The page's original text colors travel along in a custom property, so text over pictures can get the site's own light/dark choice back without switching Dusk off to read it.
-6. **Revisits.** The result of the analysis is remembered per site, together with the pages it was confirmed on. Opening such a page again applies the remembered result at the first frame and skips the full analysis (which needs two style recalculations of the whole page); a page using its own dark theme gets one cheap look at the screen instead. Anything that changes after loading, settings, the system scheme and a daily re-check still go through the full analysis.
+6. **Revisits.** The result of the analysis is remembered per site, together with the pages it was confirmed on. Opening such a page again applies the remembered result at the first frame and skips the full analysis (which needs two style recalculations of the whole page); a page using its own dark theme gets one cheap look at the screen instead. The mirrored stylesheets are kept as well, gzip-compressed in the extension's local storage and keyed by each stylesheet's address or text, its shape and the palette, so a changed stylesheet simply gets mirrored again. Anything that changes after loading, settings, the system scheme and a daily re-check still go through the full analysis.
 7. **Images and icons.** Images that could hide dark artwork are fetched, decoded and measured in the extension's service worker, off the page's main thread; recolored versions are generated there too. Black-and-white artwork is inverted; colored logos are recolored pixel by pixel (or, for SVG, color by color) so brand colors keep their hue; dark cut-out photos get a light tile. The result is shown with CSS `content: url()`, without touching the page's DOM. Inline SVG images inside CSS and icons drawn with `mask-image` are recolored too. Results are cached by the worker (per image URL, for a week), so the next visit shows recolored logos right away. Pale texture images on the page background (paper, dots) are dropped in Dusk's theme.
 
 ## Development
