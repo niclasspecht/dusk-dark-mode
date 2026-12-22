@@ -430,3 +430,22 @@ test('gradient text is colored like text, not like a surface', async () => {
   assert.ok(L(first) > 0.8, text);
   assert.ok(text.includes('background-clip:text'));
 });
+
+test('stylesheets only define the variable copies something uses', async () => {
+  const { renderTree } = await import('../src/content/mirror.ts');
+  const { references } = await import('../src/color/value.ts');
+  const rule = (head: string, vars: [string, string][], text = '') => ({ head, vars: vars.map(([n, v]) => [n, v, ''] as [string, string, string]), text, kids: null });
+  const tree = [
+    { head: '@media print', vars: null, text: '', kids: [rule(':root', [['--unused', 'var(--white)']])] },
+    rule(':root', [['--white', '#fff'], ['--space', '4px'], ['--card', 'var(--white)']]),
+    rule('.card', [], 'background-color:var(--dk-b-card, var(--card));'),
+  ];
+  const live = new Set(['--dk-b-card', '--dk-b-white']);
+  const { text, omitted } = renderTree(tree, live, ctx());
+  assert.ok(text.includes('--dk-b-card:var(--dk-b-white, var(--white));'), text);
+  assert.ok(text.includes('--dk-b-white:#262624'), text);
+  assert.ok(!text.includes('--dk-t-') && !text.includes('--dk-l-') && !text.includes('--space') && !text.includes('unused'), text);
+  assert.ok(!text.includes('@media print'), 'rules left without content are dropped');
+  assert.ok((omitted.get('--white') ?? 0) & 4, 'the text copy is noted as missing');
+  assert.deepEqual(references('var(--dk-b-a, var(--a, #fff)) solid var(--w)'), ['--dk-b-a', '--w']);
+});

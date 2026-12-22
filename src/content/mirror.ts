@@ -1,7 +1,7 @@
 import type { Oklch } from '../color/convert.ts';
 import { parseColor } from '../color/parse.ts';
 import type { Role } from '../color/transform.ts';
-import { mirrorCustomProperty, rewriteValue, type RewriteContext } from '../color/value.ts';
+import { COPIES, copyName, customCopy, references, rewriteValue, type RewriteContext } from '../color/value.ts';
 
 /**
  * Builds the dark "mirror" of a stylesheet: for every rule that sets a color,
@@ -166,8 +166,14 @@ export function readOriginalColor(value: string, base: number): { color: Oklch |
   return { color: { l: c.l >= base - 0.005 ? 0.95 : 0.2, c: 0, h: 0, a: c.a }, exact: false };
 }
 
+/** A custom property declaration; which copies of it are written is decided per page (see renderTree). */
+type VarDecl = [name: string, value: string, important: string];
+
 export interface DeclResult {
   text: string;
+  vars: VarDecl[] | null;
+  /** Variables the text refers to. */
+  refs: string[];
   lightDark: number;
   /** 1 = the rule draws an icon through a mask, 2 = through a background image URL. */
   icon: 0 | 1 | 2;
@@ -176,6 +182,7 @@ export interface DeclResult {
 /** Mirror the color declarations of one style declaration block. */
 export function mirrorDeclarations(style: CSSStyleDeclaration, ctx: RewriteContext, backdrop = false): DeclResult {
   let text = '';
+  let vars: VarDecl[] | null = null;
   let lightDark = 0;
   let pendingShorthands: Set<string> | null = null;
   // Mask icons are painted with their background color: treat it like text.
@@ -193,10 +200,7 @@ export function mirrorDeclarations(style: CSSStyleDeclaration, ctx: RewriteConte
     const prop = style[i];
     if (prop.charCodeAt(0) === 45 && prop.charCodeAt(1) === 45) {
       const value = style.getPropertyValue(prop);
-      const decls = mirrorCustomProperty(prop, value, ctx);
-      if (!decls) continue;
-      const imp = style.getPropertyPriority(prop) ? '!important' : '';
-      for (const [n, v] of decls) text += `${n}:${v}${imp};`;
+      (vars ??= []).push([prop, value, style.getPropertyPriority(prop) ? '!important' : '']);
       if (value.includes('light-dark(')) lightDark++;
       continue;
     }
@@ -249,12 +253,26 @@ export function mirrorDeclarations(style: CSSStyleDeclaration, ctx: RewriteConte
     // Tailwind sets the gradient in other classes, through these variables.
     for (const v of ['stops', 'from', 'via', 'to', 'via-stops']) text += `--dk-b-tw-gradient-${v}:var(--dk-t-tw-gradient-${v});`;
   }
-  return { text, lightDark, icon };
+  return { text, vars, refs: references(text), lightDark, icon };
+}
+
+/** One mirrored rule or at-rule. */
+interface TreeNode {
+  head: string;
+  vars: VarDecl[] | null;
+  text: string;
+  kids: TreeNode[] | null;
 }
 
 export interface SheetMirror {
-  /** Transformed (synthetic dark theme) CSS. */
+  /** Transformed (synthetic dark theme) CSS, with the variable copies needed when it was rendered. */
   transform: string;
+  /** What `transform` is rendered from; null for a mirror remembered from an earlier visit. */
+  tree: TreeNode[] | null;
+  /** Variables the sheet's own properties refer to. */
+  refs: string[];
+  /** Copies left out because nothing referred to them: property → bits by COPIES index. */
+  omitted: Map<string, number>;
   /** The page's own dark-mode rules, unwrapped from their media query. */
   native: string;
   /** How much dark-mode CSS the page ships: style rules in dark media queries + light-dark() uses. */
@@ -328,14 +346,68 @@ interface WalkState {
   classThemes: Record<string, number>;
   maskIcons: string[];
   imageIcons: string[];
+  refs: Set<string>;
 }
 
 function wrap(wrappers: string[], inner: string): string {
   return wrappers.map((w) => w + '{').join('') + inner + '}'.repeat(wrappers.length);
 }
 
-function walk(rules: CSSRuleList, state: WalkState, wrappers: string[]): string {
-  let out = '';
+/**
+ * Write a mirrored sheet with the variable copies in `live`. The property
+ * itself is also repeated where the sheet gives it a color of its own, for
+ * uses Dusk doesn't see (scripts reading chart colors).
+ */
+export function renderTree(tree: TreeNode[], live: ReadonlySet<string>, ctx: RewriteContext): { text: string; omitted: Map<string, number> } {
+  const literal = new Set<string>();
+  const find = (nodes: TreeNode[]) => {
+    for (const n of nodes) {
+      if (n.vars) for (const [name, value] of n.vars) if (!literal.has(name) && !value.includes('var(') && customCopy(name, value, '', ctx) !== null) literal.add(name);
+      if (n.kids) find(n.kids);
+    }
+  };
+  find(tree);
+  const omitted = new Map<string, number>();
+  const render = (nodes: TreeNode[]): string => {
+    let out = '';
+    for (const n of nodes) {
+      let inner = '';
+      if (n.vars) {
+        for (const [name, value, imp] of n.vars) {
+          for (let i = 0; i < COPIES.length; i++) {
+            const as = copyName(name, COPIES[i]);
+            if (live.has(as)) {
+              const v = customCopy(name, value, COPIES[i], ctx);
+              if (v !== null) inner += `${as}:${v}${imp};`;
+              continue;
+            }
+            if (i === 0 && literal.has(name)) inner += `${name}:${value.includes('var(') ? value : customCopy(name, value, '', ctx) ?? value}${imp};`;
+            omitted.set(name, (omitted.get(name) ?? 0) | (1 << i));
+          }
+        }
+      }
+      inner += n.text;
+      if (n.kids) inner += render(n.kids);
+      if (inner) out += `${n.head}{${inner}}`;
+    }
+    return out;
+  };
+  return { text: render(tree), omitted };
+}
+
+/** The custom properties a sheet defines through other variables. */
+export function aliasesIn(tree: TreeNode[], add: (name: string, value: string) => void): void {
+  for (const n of tree) {
+    if (n.vars) for (const [name, value] of n.vars) if (value.includes('var(')) add(name, value);
+    if (n.kids) aliasesIn(n.kids, add);
+  }
+}
+
+function walk(rules: CSSRuleList, state: WalkState, wrappers: string[]): TreeNode[] {
+  const out: TreeNode[] = [];
+  const group = (head: string, kids: TreeNode[]) => {
+    if (kids.length) out.push({ head, vars: null, text: '', kids });
+  };
   for (let i = 0; i < rules.length; i++) {
     const rule = rules[i];
     if (rule instanceof CSSStyleRule) {
@@ -356,8 +428,9 @@ function walk(rules: CSSRuleList, state: WalkState, wrappers: string[]): string 
       if (decl.icon && wrappers.every((w) => w.startsWith('@'))) {
         (decl.icon === 1 ? state.maskIcons : state.imageIcons).push(rule.selectorText);
       }
-      const children = nested ? walk(nested, state, [...wrappers, rule.selectorText]) : '';
-      if (decl.text || children) out += `${rule.selectorText}{${decl.text}${children}}`;
+      for (const r of decl.refs) state.refs.add(r);
+      const kids = nested ? walk(nested, state, [...wrappers, rule.selectorText]) : null;
+      if (decl.text || decl.vars || kids?.length) out.push({ head: rule.selectorText, vars: decl.vars, text: decl.text, kids });
     } else if (rule instanceof CSSMediaRule && DARK_TEST.test(rule.media.mediaText)) {
       // The page's own dark theme: keep it verbatim for "native" mode.
       const condition = rule.media.mediaText.replace(DARK_QUERY, '(min-width: 0px)');
@@ -369,21 +442,20 @@ function walk(rules: CSSRuleList, state: WalkState, wrappers: string[]): string 
       continue;
     } else if (rule instanceof CSSMediaRule && LIGHT_QUERY.test(rule.media.mediaText)) {
       // Light-only rules: mirror them like any others (they apply while the OS is light).
-      const inner = walk(rule.cssRules, state, [...wrappers, `@media ${rule.media.mediaText}`]);
-      if (inner) out += `@media ${rule.media.mediaText}{${inner}}`;
+      group(`@media ${rule.media.mediaText}`, walk(rule.cssRules, state, [...wrappers, `@media ${rule.media.mediaText}`]));
     } else if (rule instanceof CSSKeyframesRule) {
-      let frames = '';
+      const frames: TreeNode[] = [];
       for (let k = 0; k < rule.cssRules.length; k++) {
         const frame = rule.cssRules[k] as CSSKeyframeRule;
-        const d = mirrorDeclarations(frame.style, state.ctx).text;
-        if (d) frames += `${frame.keyText}{${d}}`;
+        const d = mirrorDeclarations(frame.style, state.ctx);
+        for (const r of d.refs) state.refs.add(r);
+        if (d.text || d.vars) frames.push({ head: frame.keyText, vars: d.vars, text: d.text, kids: null });
       }
-      if (frames) out += `@keyframes ${rule.name}{${frames}}`;
+      group(`@keyframes ${rule.name}`, frames);
     } else if (!(rule instanceof CSSImportRule)) {
       const header = groupHeader(rule);
       if (!header) continue;
-      const inner = walk((rule as CSSGroupingRule).cssRules, state, [...wrappers, header]);
-      if (inner) out += `${header}{${inner}}`;
+      group(header, walk((rule as CSSGroupingRule).cssRules, state, [...wrappers, header]));
     }
   }
   return out;
@@ -396,14 +468,18 @@ export function mirrorSheet(
   wrappers: string[],
   nativeOnly = false,
 ): SheetMirror {
-  const state: WalkState = { ctx, cache, native: [], nativeWeight: 0, nativeOnly, classThemes: {}, maskIcons: [], imageIcons: [] };
-  const transform = walk(rules, state, []);
+  const state: WalkState = { ctx, cache, native: [], nativeWeight: 0, nativeOnly, classThemes: {}, maskIcons: [], imageIcons: [], refs: new Set() };
+  let tree = walk(rules, state, []);
+  for (let i = wrappers.length - 1; i >= 0 && tree.length; i--) tree = [{ head: wrappers[i], vars: null, text: '', kids: tree }];
   return {
     full: !nativeOnly,
     classThemes: state.classThemes,
     maskIcons: state.maskIcons,
     imageIcons: state.imageIcons,
-    transform: transform && wrappers.length ? wrap(wrappers, transform) : transform,
+    transform: '',
+    tree: nativeOnly ? null : tree,
+    refs: [...state.refs],
+    omitted: new Map(),
     native: state.native.length ? wrap(wrappers, state.native.join('')) : '',
     nativeWeight: state.nativeWeight,
   };

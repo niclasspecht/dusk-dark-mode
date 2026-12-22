@@ -12,6 +12,16 @@ import { fileURLToPath } from 'node:url';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const ext = join(root, 'dist');
+/** What Dusk has to decide on each page. */
+const EXPECTED = {
+  bright: 'transform/',
+  dark: 'off/dark',
+  native: 'native/',
+  dynamic: 'transform/',
+  components: 'transform/',
+  'class-theme': 'native/',
+  toggle: 'off/native',
+};
 const out = join(root, 'test/screenshots');
 mkdirSync(out, { recursive: true });
 const executablePath =
@@ -72,6 +82,11 @@ async function run(withExtension) {
           return 'no status: ' + e.message;
         }
       }, page.url());
+    }
+    const want = EXPECTED[name];
+    if (withExtension && want && !info.status?.startsWith(want)) {
+      console.error(`FAIL ${name}: expected ${want}, got ${info.status}`);
+      process.exitCode = 1;
     }
     const file = join(out, `${name}${withExtension ? '' : '.before'}.png`);
     await page.screenshot({ path: file });

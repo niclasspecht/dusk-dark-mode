@@ -1,6 +1,6 @@
-import type { RewriteContext } from '../color/value.ts';
+import { COPIES, copyName, customCopy, parseCopy, references, type RewriteContext } from '../color/value.ts';
 import type { FetchCssResponse, Message } from '../shared/messages.ts';
-import { mirrorSheet, type DeclResult, type SheetMirror } from './mirror.ts';
+import { aliasesIn, mirrorSheet, renderTree, type DeclResult, type SheetMirror } from './mirror.ts';
 import { hash, type MirrorStore } from './persist.ts';
 
 /**
@@ -29,10 +29,19 @@ interface Entry {
   applied: string | null;
   ruleCount: number;
   generation: number;
+  loose: number;
   /** Used by several identical component stylesheets. */
   shared?: boolean;
   /** URL of the source sheet, when its relative url()s don't resolve against the document. */
   base: string | null;
+  /** Where the mirror comes from, to read it again. */
+  source: WeakRef<CSSStyleSheet>;
+  wrappers: string[];
+  /** Its key in the mirror store. */
+  key: string | null;
+  /** How much of the list of needed copies it has been checked against. */
+  checked: number;
+  ref: WeakRef<Entry> | null;
 }
 
 /** Debug counters (read by the debug build only). */
@@ -40,7 +49,7 @@ export const stats = { computes: 0, computeMs: 0, hits: 0 };
 
 declare const __DEBUG__: boolean;
 
-const EMPTY: SheetMirror = { transform: '', native: '', nativeWeight: 0, full: true, classThemes: {}, maskIcons: [], imageIcons: [] };
+const EMPTY: SheetMirror = { tree: null, refs: [], omitted: new Map(), transform: '', native: '', nativeWeight: 0, full: true, classThemes: {}, maskIcons: [], imageIcons: [] };
 
 /** A cheap fingerprint of one rule (cssText would serialize a whole @layer). */
 function ruleShape(r: CSSRule): string {
@@ -53,6 +62,8 @@ export class SheetRegistry {
   private entries = new WeakMap<CSSStyleSheet, Entry>();
   private dirty = new WeakSet<CSSStyleSheet>();
   private generation = 0;
+  /** Changes to constructed sheets nobody can attribute to one of them. */
+  private loose = 0;
   private cache = new WeakMap<CSSRule, DeclResult>();
   private ours = new WeakSet<CSSStyleSheet>();
   private fetched = new Map<string, CSSStyleSheet[] | 'pending' | 'failed'>();
@@ -136,6 +147,12 @@ export class SheetRegistry {
       applied: null,
       ruleCount: -1,
       generation: -1,
+      loose: this.loose,
+      source: new WeakRef(src.sheet),
+      wrappers: src.wrappers,
+      key: null,
+      checked: 0,
+      ref: null,
     };
     this.ours.add(entry.mirror);
     return entry;
@@ -147,7 +164,7 @@ export class SheetRegistry {
       this.dirty.add(sheet);
       this.mutated.add(sheet);
     }
-    else this.generation++;
+    else this.loose++;
   }
 
   own(sheet: CSSStyleSheet): void {
@@ -239,7 +256,6 @@ export class SheetRegistry {
     load(href, 0).then(
       (sheets) => {
         this.fetched.set(href, sheets);
-        this.generation++;
         this.onAsyncUpdate();
       },
       () => {
@@ -291,12 +307,15 @@ export class SheetRegistry {
     const stale =
       !entry.data ||
       entry.generation !== this.generation ||
+      (entry.loose !== this.loose && !src.sheet.ownerNode && !entry.base) ||
       this.dirty.has(src.sheet) ||
       (rules?.length ?? -1) !== entry.ruleCount ||
       (this.mode === 'transform' && !entry.data.full);
     if (stale) {
       this.dirty.delete(src.sheet);
       entry.generation = this.generation;
+      if (entry.loose !== this.loose) this.mutated.add(src.sheet);
+      entry.loose = this.loose;
       entry.ruleCount = rules?.length ?? -1;
       if (!rules) entry.data = EMPTY;
       else {
@@ -318,24 +337,135 @@ export class SheetRegistry {
             const ms = performance.now() - t;
             if (ms > 0.5) document.documentElement.dataset.duskMiss = (document.documentElement.dataset.duskMiss ?? '') + ` ${why}:${rules.length}:${ms.toFixed(1)}:${(src.sheet.href ?? owner?.nodeName ?? 'adopted').slice(-30)}`;
           }
-          if (key) this.store!.put(key, entry.data, this.paletteKey());
         }
+        entry.key = key;
+        if (full) this.track(entry);
+        else if (key && !hit) this.store!.put(key, entry.data, this.paletteKey());
       }
     }
-    if (this.mode) {
-      let text = this.mode === 'native' ? entry.data!.native : entry.data!.transform;
-      if (entry.base && text.includes('url(')) text = absoluteUrls(text, entry.base);
-      if (text !== entry.applied) {
-        try {
-          entry.mirror.replaceSync(text);
-        } catch {
-          entry.mirror.replaceSync('');
-        }
-        entry.applied = text;
-        this.rewrites++;
-      }
-    }
+    if (this.mode) this.touched.add(entry);
     return entry;
+  }
+
+  // --- Needed variable copies -------------------------------------------------
+
+  /** Copies of custom properties something refers to, in the order they came up. */
+  private live = new Set<string>();
+  private liveList: string[] = [];
+  /** Properties defined through other variables, with those definitions. */
+  private aliases = new Map<string, Set<string>>();
+  /** Entries whose mirrors left copies out. */
+  private tracked = new Set<WeakRef<Entry>>();
+  /** Entries to (re)write in the next settle(). */
+  private unrendered = new Set<Entry>();
+  private touched = new Set<Entry>();
+
+  /** Something on the page refers to these variables (inline styles). True if that takes new copies. */
+  use(text: string): boolean {
+    const before = this.liveList.length;
+    for (const r of references(text)) this.need(r);
+    return this.liveList.length > before;
+  }
+
+  private need(name: string): void {
+    if (this.live.has(name)) return;
+    this.live.add(name);
+    this.liveList.push(name);
+    const [prop, copy] = parseCopy(name);
+    const defs = this.aliases.get(prop);
+    if (defs) for (const value of defs) for (const r of references(customCopy(prop, value, copy, this.getCtx()) ?? '')) this.need(r);
+  }
+
+  /** A sheet's mirror was made or found: note what it needs and defines. */
+  private track(entry: Entry): void {
+    const data = entry.data!;
+    if (data.tree) {
+      const ctx = this.getCtx();
+      aliasesIn(data.tree, (name, value) => {
+        let defs = this.aliases.get(name);
+        if (!defs) this.aliases.set(name, (defs = new Set()));
+        if (defs.has(value)) return;
+        defs.add(value);
+        for (const c of COPIES) if (this.live.has(copyName(name, c))) for (const r of references(customCopy(name, value, c, ctx) ?? '')) this.need(r);
+      });
+      this.unrendered.add(entry);
+    }
+    for (const r of data.refs) this.need(r);
+    entry.checked = 0;
+    entry.ref ??= new WeakRef(entry);
+    this.tracked.add(entry.ref);
+  }
+
+  /** Is a copy this mirror left out needed by now? */
+  private lacks(entry: Entry): boolean {
+    const { omitted } = entry.data!;
+    const from = entry.checked;
+    const list = this.liveList;
+    entry.checked = list.length;
+    if (!omitted.size || from === list.length) return false;
+    if (list.length - from > omitted.size) {
+      for (const [name, bits] of omitted) {
+        for (let i = 0; i < COPIES.length; i++) if (bits & (1 << i) && this.live.has(copyName(name, COPIES[i]))) return true;
+      }
+      return false;
+    }
+    for (let i = from; i < list.length; i++) {
+      const [prop, copy] = parseCopy(list[i]);
+      if ((omitted.get(prop) ?? 0) & (1 << COPIES.indexOf(copy))) return true;
+    }
+    return false;
+  }
+
+  /** Write the mirrors that are new or lack a copy that is needed by now, and apply them. */
+  settle(): void {
+    if (this.mode === 'transform') {
+      const ctx = this.getCtx();
+      for (;;) {
+        for (const ref of this.tracked) {
+          const e = ref.deref();
+          if (!e) this.tracked.delete(ref);
+          else if (e.data?.full && !this.unrendered.has(e) && this.lacks(e)) this.unrendered.add(e);
+        }
+        if (!this.unrendered.size) break;
+        const list = [...this.unrendered];
+        this.unrendered.clear();
+        for (const e of list) {
+          if (!e.data!.tree) {
+            // Remembered from an earlier visit, where less was needed: read the sheet itself.
+            const sheet = e.source.deref();
+            try {
+              if (sheet) e.data = mirrorSheet(sheet.cssRules, ctx, this.cache, e.wrappers);
+            } catch {
+              /* unreadable by now */
+            }
+            if (e.data!.tree) this.track(e);
+            continue;
+          }
+          const { text, omitted } = renderTree(e.data!.tree, this.live, ctx);
+          e.data!.transform = text;
+          e.data!.omitted = omitted;
+          e.checked = this.liveList.length;
+          if (e.key) this.store?.put(e.key, e.data!, this.paletteKey());
+          this.touched.add(e);
+        }
+      }
+    }
+    if (!this.mode) return;
+    for (const e of this.touched) this.applyText(e);
+    this.touched.clear();
+  }
+
+  private applyText(entry: Entry): void {
+    let text = this.mode === 'native' ? entry.data!.native : entry.data!.transform;
+    if (entry.base && text.includes('url(')) text = absoluteUrls(text, entry.base);
+    if (text === entry.applied) return;
+    try {
+      entry.mirror.replaceSync(text);
+    } catch {
+      entry.mirror.replaceSync('');
+    }
+    entry.applied = text;
+    this.rewrites++;
   }
 
   /** Cheap check whether a source changed since its mirror was computed. */
@@ -374,10 +504,11 @@ export class Scope {
     const order: CSSStyleSheet[] = [];
     const data: SheetMirror[] = [];
     const sources = this.registry.collect(this.root);
-    for (const src of sources) {
-      const entry = this.registry.entryFor(src);
+    const entries = sources.map((src) => this.registry.entryFor(src));
+    this.registry.settle();
+    for (const entry of entries) {
       data.push(entry.data!);
-      if (mode && entry.applied) order.push(entry.mirror);
+      if (mode && (entry.applied || entry.data!.omitted.size)) order.push(entry.mirror);
     }
     this.data = data;
     // A component that has no styles yet may be about to add its own, and

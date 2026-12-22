@@ -99,32 +99,34 @@ Click the toolbar icon to:
 Dusk is built to be unnoticeable, also on slow machines:
 
 - **No work where none is needed.** Pages that are already dark cost one quick look at the screen. A site's own dark theme is switched on with a single class or media rule, without restyling anything.
+- **The site's own theme at once.** If the stylesheets plainly bring a `prefers-color-scheme` dark theme, it is switched on before the page is laid out for the first time, and confirmed with one look afterwards.
 - **Remembered results.** On a revisit the decision is applied before the first paint and the analysis is skipped. The dark versions of the site's stylesheets are remembered too (compressed, at most 4 MB for all sites together, least recently used sites dropped first, nothing older than a week), so they aren't recomputed.
 - **Lean while loading.** While a page streams in under its own dark theme, Dusk doesn't look at every inserted element (tens of thousands on a news front page); it notices new stylesheets once per frame and catches up in one pass when the document is complete.
-- **Lazy readability pass.** Only text near the viewport is checked, in idle time slices, with all reads before any writes; the rest when you scroll to it. Under a site's own dark theme only dark text is looked at.
+- **Lazy readability pass.** Only text near the viewport is checked, in idle time slices, with all reads before any writes, and marks are written right before the next frame, all at once; the rest when you scroll to it. Under a site's own dark theme only dark text is looked at.
 - **Off the main thread.** Images are fetched, measured and recolored in the service worker, and cached for a week.
 - **Shared mirrors.** A stylesheet used by hundreds of components is processed once; styles go through `adoptedStyleSheets`, never through DOM nodes.
 
 Measured with `node test/bench.mjs` (Chrome DevTools Protocol, extra main-thread time of the page with vs. without Dusk, median of 3 runs, scrolling three screens; desktop Ryzen 5 9600X). Both versions were measured side by side, so the numbers can't be compared with those of earlier READMEs:
 
-| Page | First visit 0.8.2 | First visit 0.9.0 | Revisit 0.8.2 | Revisit 0.9.0 |
+| Page | First visit 0.9.0 | First visit 0.10.0 | Revisit 0.9.0 | Revisit 0.10.0 |
 |---|---:|---:|---:|---:|
-| Wikipedia article (own dark theme) | +47 ms | +57 ms | +20 ms | +14 ms |
-| Hacker News | +18 ms | +18 ms | +12 ms | +16 ms |
-| Python docs | +59 ms | +64 ms | +43 ms | +46 ms |
-| GitHub repository (own dark theme) | +125 ms | +136 ms | +40 ms | +36 ms |
-| BBC | +56 ms | +64 ms | +53 ms | +70 ms |
-| Spiegel (large news front page) | +161 ms | +155 ms | +86 ms | +80 ms |
-| Apple | +499 ms | +244 ms | +284 ms | +109 ms |
-| Stripe | +693 ms | +527 ms | +594 ms | +297 ms |
+| Wikipedia article (own dark theme) | +68 ms | +56 ms | +17 ms | +17 ms |
+| Hacker News | +19 ms | +21 ms | +16 ms | +19 ms |
+| Python docs | +74 ms | +40 ms | +45 ms | +33 ms |
+| GitHub repository (own dark theme) | +112 ms | +33 ms | +13 ms | +40 ms |
+| BBC | +83 ms | +96 ms | +40 ms | +39 ms |
+| Spiegel (large news front page) | +192 ms | +176 ms | +77 ms | +88 ms |
+| Apple | +259 ms | +197 ms | +128 ms | +137 ms |
+| Stripe | +701 ms | +522 ms | +316 ms | +305 ms |
+| **All eight** | **+1508 ms** | **+1141 ms** | **+652 ms** | **+678 ms** |
 
-Large, modern pages got much cheaper; the others are level, give or take the ±20 ms single pages vary between runs. Most of the readability pass runs in idle time, after the page has loaded.
+First visits got about a quarter cheaper; revisits are level, give or take the ±30 ms single pages vary between runs. The goal is at most 100 ms per page. Stripe, Apple and Spiegel's first visit are still above it: Stripe recalculates the style of its whole page some 50 times per visit, and each of those takes a little longer with a second set of colors in place. Most of the readability pass runs in idle time, after the page has loaded.
 
 ## How it works
 
 1. **Detection.** Once the DOM is ready, Dusk samples a grid of points across the viewport and resolves the background actually visible at each spot (images and videos are ignored). If most of it is bright, the page gets darkened. This runs with Dusk's own styles briefly disabled inside a single task, so it never flickers.
 2. **Native dark theme.** While reading the page's stylesheets, Dusk collects rules inside `@media (prefers-color-scheme: dark)` and counts selectors that depend on a root switch such as `.dark` or `[data-theme=dark]`. It tries the most likely candidate and keeps it only if the page really turns dark, including the page background itself: half-finished dark themes that leave the page white get Dusk's own theme instead, and single bars or dialogs a theme forgot are darkened to match. Candidates that failed are remembered per site, so the trial isn't repeated on every visit. If the page's own scripts keep removing the switch, Dusk backs off after a few rounds instead of fighting.
-3. **Synthesized dark theme.** Otherwise, every stylesheet gets a *mirror*: same selectors, same cascade (media queries, layers, `!important`), transformed colors. Each color is mapped by its role — background, text, border, shadow — because the same light gray must become a dark surface as a background but stay light as text. Design tokens (CSS custom properties) get role-specific copies, so `--gray-900` can be light text in one place and a dark footer in another. Channel triplets used by Bootstrap, Tailwind and shadcn/ui (`255, 255, 255`, `0 0% 100%`) and Tailwind's variable opacity (`rgb(255 255 255 / var(--tw-bg-opacity))`) are handled too.
+3. **Synthesized dark theme.** Otherwise, every stylesheet gets a *mirror*: same selectors, same cascade (media queries, layers, `!important`), transformed colors. Each color is mapped by its role — background, text, border, shadow — because the same light gray must become a dark surface as a background but stay light as text. Design tokens (CSS custom properties) get role-specific copies, so `--gray-900` can be light text in one place and a dark footer in another. Only copies something on the page refers to are written: every variable on the root has to be resolved for the whole page. Channel triplets used by Bootstrap, Tailwind and shadcn/ui (`255, 255, 255`, `0 0% 100%`) and Tailwind's variable opacity (`rgb(255 255 255 / var(--tw-bg-opacity))`) are handled too.
 4. **Keeping up.** A `MutationObserver` handles new styles, inline styles and legacy color attributes; a tiny main-world hook catches CSS-in-JS libraries that add rules via `insertRule()` and reports new shadow roots, closed ones included (many consent dialogs and chat widgets use them). Cross-origin stylesheets, whose rules a page can't read, are fetched by the extension and mirrored the same way. Mirrors are shared, so a stylesheet used by hundreds of components is processed once.
 5. **Readability pass.** At idle time, in small slices, Dusk walks the text near the viewport, finds the surface behind each piece of text (following slots into web components) and checks the contrast. Parts of the page far below are skipped in one step and looked at when you scroll there, so a long article costs no more than its first screens. Text directly on the page background is skipped quickly, since the color mapping already guarantees contrast there. The page's original text colors travel along in a custom property, so text over pictures can get the site's own light/dark choice back without switching Dusk off to read it. What counts is the picture at the text's own spot, including fades drawn over it.
 6. **Revisits.** The result of the analysis is remembered per site, together with the pages it was confirmed on. Opening such a page again applies the remembered result at the first frame and skips the full analysis (which needs two style recalculations of the whole page); a page using its own dark theme gets one cheap look at the screen instead. The mirrored stylesheets are kept as well, gzip-compressed in the extension's local storage and keyed by each stylesheet's address or text, its shape and the palette, so a changed stylesheet simply gets mirrored again. Anything that changes after loading, settings, the system scheme and a daily re-check still go through the full analysis.

@@ -1,4 +1,5 @@
 declare const __DEBUG__: boolean;
+import { write } from './write.ts';
 import { formatColor, oklchToLinearSrgb, type Oklch } from '../color/convert.ts';
 import { parseColor } from '../color/parse.ts';
 import type { Palette } from '../color/transform.ts';
@@ -32,6 +33,8 @@ export const PATCH_ATTR = 'data-dusk-patch';
 /** Debug counters (read by the debug build only). */
 export const contrastStats = { contrastMs: 0, checks: 0, far: 0, nearCalls: 0, zero: 0 };
 export const BUTTON_ATTR = 'data-dusk-btn';
+/** After turning dark, a page's own color transitions are over by then. */
+const FADES_MS = 2500;
 /** A color of the element's own, for data-dusk-ink=own. */
 const INK_VAR = '--dk-ic';
 /** On marked icons whose fill has to follow the mark. */
@@ -200,8 +203,13 @@ export class ContrastFixer {
     const w = this.writes;
     if (!w.length) return;
     this.writes = [];
-    for (const f of w) f();
+    const { epoch } = this;
+    write(() => {
+      if (this.active && epoch === this.epoch) for (const f of w) f();
+    });
   }
+  /** Counts resets: marks decided before one are void. */
+  private epoch = 0;
   /** Text over pictures, handled together at the end of a scan (see settlePictures). */
   private overImages: OnPicture[] = [];
   /**
@@ -262,7 +270,8 @@ export class ContrastFixer {
       if (this.pending.size && this.active) idle(run);
       else {
         this.scheduled = false;
-        this.recheckAfterFades();
+        // Once the marks are on: they may start fades of their own.
+        write(() => this.recheckAfterFades());
       }
     };
     idle(run);
@@ -392,6 +401,7 @@ export class ContrastFixer {
     let bars: Element[] | null = null;
     // Neighbouring pictures share their boxes: measure each text once.
     const centers = new Map<Element, { x: number; y: number }>();
+    const hasText = new Map<Element, boolean>();
     for (const pic of pics) {
       const r = pic.getBoundingClientRect();
       if (r.width * r.height < 4000 || r.bottom < -innerHeight || r.top > innerHeight * 3) continue;
@@ -401,7 +411,9 @@ export class ContrastFixer {
       const boxes: Element[] = [];
       // Boxes hardly larger than the picture (a card and its background) don't count.
       for (let i = 0, further = 0, box = pic.parentElement; box && box !== document.body && i < 20 && further < 2; i++, box = box.parentElement) {
-        if (!box.textContent?.trim()) continue;
+        let texty = hasText.get(box);
+        if (texty === undefined) hasText.set(box, (texty = !!box.textContent?.trim()));
+        if (!texty) continue;
         const b = box.getBoundingClientRect();
         if (b.width * b.height > r.width * r.height * 1.3) further++;
         boxes[0] = box; // holds the ones before it
@@ -431,8 +443,15 @@ export class ContrastFixer {
    * white to dark): marks made meanwhile were judged on colors in between.
    */
   private recheckAfterFades(): void {
+    if (this.unsure.size && !this.unsureTimer)
+      this.unsureTimer = setTimeout(() => {
+        this.unsureTimer = undefined;
+        const els = [...this.unsure];
+        this.unsure.clear();
+        for (const el of els) if (el.isConnected) this.rescan(el);
+      }, 700);
     // Later on, nothing fades because of Dusk (and asking is not free).
-    if (this.fading || !this.marked.size || performance.now() - this.darkSince > 2500) return this.marked.clear();
+    if (!this.active || this.fading || !this.marked.size || performance.now() - this.darkSince > FADES_MS) return this.marked.clear();
     const fades = document
       .getAnimations()
       .filter((a) => a instanceof CSSTransition && /color|background|^fill$/.test(a.transitionProperty) && a.playState === 'running');
@@ -469,6 +488,10 @@ export class ContrastFixer {
   }
   private fading = false;
   private darkSince = 0;
+  /** Buttons that fade their color and weren't marked: seen halfway, maybe. Looked at once more. */
+  private unsure = new Set<Element>();
+  private unsureSeen = new WeakSet<Element>();
+  private unsureTimer: ReturnType<typeof setTimeout> | undefined;
   /** Elements marked in this scan. */
   private marked = new Set<Element>();
 
@@ -481,6 +504,7 @@ export class ContrastFixer {
     this.far = [];
     this.farSet = new WeakSet();
     this.writes = [];
+    this.epoch++;
     this.onPictures.clear();
     this.overImages = [];
     for (const root of roots) {
@@ -499,6 +523,7 @@ export class ContrastFixer {
     this.far = [];
     this.farSet = new WeakSet();
     this.writes = [];
+    this.epoch++;
     this.onPictures.clear();
     this.overImages = [];
     for (const root of roots) {
@@ -975,6 +1000,14 @@ export class ContrastFixer {
           (el as HTMLElement).style?.setProperty(LIFT_VAR, lift);
           el.setAttribute(BUTTON_ATTR, 'lift');
         });
+      } else if (
+        performance.now() - this.darkSince < FADES_MS &&
+        !this.unsureSeen.has(el) &&
+        parseFloat(cs.transitionDuration) > 0 &&
+        /background|all/.test(cs.transitionProperty)
+      ) {
+        this.unsureSeen.add(el);
+        this.unsure.add(el);
       }
     }
     // A bar Dusk darkened inside a site's own dark theme: its text was never mapped, check it.

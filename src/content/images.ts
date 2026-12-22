@@ -1,3 +1,4 @@
+import { write } from './write.ts';
 import { formatColor, oklchToRgb255 } from '../color/convert.ts';
 import { classify, coverGrid, MAX_RECOLOR_PIXELS, recolorPixels, SIZE, type Measure } from '../color/pixels.ts';
 import { parseColor } from '../color/parse.ts';
@@ -171,8 +172,12 @@ export class ImageFixer {
     if (!this.active || img.currentSrc !== src) return;
     const mark = a ? await this.markFor(img, src, a) : null;
     if (!this.active || img.currentSrc !== src) return;
-    if (mark) img.setAttribute(IMAGE_ATTR, mark);
-    else if (img.hasAttribute(IMAGE_ATTR)) img.removeAttribute(IMAGE_ATTR);
+    if (mark === img.getAttribute(IMAGE_ATTR)) return;
+    write(() => {
+      if (!this.active || img.currentSrc !== src) return;
+      if (mark) img.setAttribute(IMAGE_ATTR, mark);
+      else img.removeAttribute(IMAGE_ATTR);
+    });
   }
 
   private async markFor(img: HTMLImageElement, src: string, a: Analysis): Promise<string | null> {
@@ -265,18 +270,22 @@ export class ImageFixer {
     if (img?.naturalWidth && !SVG_URL.test(src)) {
       try {
         const { naturalWidth: width, naturalHeight: height } = img;
+        // Fetched from the browser's cache and decoded off this thread. A
+        // picture from another server would be off limits anyway (unless it
+        // allows it): those are measured by the service worker.
+        if (!/^(blob|data):/.test(src) && new URL(src).origin !== location.origin && img.crossOrigin === null) throw 0;
+        const blob = await (await fetch(src, { cache: 'force-cache', credentials: 'same-origin' })).blob();
         const scale = Math.min(1, 64 / Math.max(width, height));
         const w = Math.max(1, Math.round(width * scale));
         const h = Math.max(1, Math.round(height * scale));
-        const bm = await createImageBitmap(img, { resizeWidth: w, resizeHeight: h, resizeQuality: 'low' });
+        const bm = await createImageBitmap(blob, { resizeWidth: w, resizeHeight: h, resizeQuality: 'low' });
         const ctx = this.context(w, h);
         ctx.clearRect(0, 0, w, h);
         ctx.drawImage(bm, 0, 0);
         bm.close();
         return { width, height, grid: coverGrid(ctx.getImageData(0, 0, w, h).data, w) };
       } catch {
-        // From another server: its pixels are off limits here (and the canvas is tainted now).
-        this.canvas = null;
+        /* the service worker can */
       }
     }
     const a = await this.analyse(src, img);

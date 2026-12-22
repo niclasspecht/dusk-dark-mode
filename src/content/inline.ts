@@ -53,9 +53,12 @@ export class InlineStyler {
   private saved = new WeakMap<Styled, Map<string, Saved>>();
 
   private getCtx: () => RewriteContext;
+  /** Told about rewritten values that refer to variables: stylesheets only define the copies in use. */
+  private onUse: (text: string) => void;
 
-  constructor(getCtx: () => RewriteContext) {
+  constructor(getCtx: () => RewriteContext, onUse: (text: string) => void) {
     this.getCtx = getCtx;
+    this.onUse = onUse;
   }
 
   processTree(root: Node): void {
@@ -155,6 +158,7 @@ export class InlineStyler {
 
   private set(el: Styled, saved: Map<string, Saved>, prop: string, value: string, orig: string, prio: string) {
     el.style.setProperty(prop, value, prio);
+    if (value.includes('var(')) this.onUse(value);
     saved.set(prop, { orig, prio, mine: el.style.getPropertyValue(prop) });
   }
 

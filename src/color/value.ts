@@ -299,26 +299,66 @@ function clearsColor(name: string, value: string): boolean {
   return /^(none|initial|inherit|unset|revert|0 0( 0){0,2}( #0000)?)$/i.test(v) && /colou?r|bg|background|fill|stroke|border|shadow|surface|text/i.test(name);
 }
 
+/** Does this custom property's value hold a color, or possibly pass one on? */
+function isColorish(value: string, ctx: RewriteContext): boolean {
+  // Vivid mid-tones (brand blues and reds) stay the same as a fill, but not as text.
+  return value.includes('var(') || rewriteCustom(value, 'bg', ctx) !== value || rewriteCustom(value, 'text', ctx) !== value;
+}
+
+/** Shadow copies also serve translucent fills of modal backdrops (see mirror.ts). */
+const SHADOWISH = /\d(px|rem|em)\b|shadow|backdrop|overlay|scrim|rgba|hsla|\/|#[0-9a-f]{8}\b/i;
+
 /**
  * Mirror one custom property declaration. Returns the declarations to emit
  * (the property itself plus role copies), or null if it holds no color.
  */
 export function mirrorCustomProperty(name: string, value: string, ctx: RewriteContext): [string, string][] | null {
   if (name.startsWith('--dk-')) return null;
-  const asBg = rewriteCustom(value, 'bg', ctx);
-  // Vivid mid-tones (brand blues and reds) stay the same as a fill, but not as text.
-  const asText = rewriteCustom(value, 'text', ctx);
-  const isColorish = asBg !== value || asText !== value || value.includes('var(');
-  if (!isColorish) return clearsColor(name, value) ? CUSTOM_ROLES.map((role) => [role ? roleVarName(name, role)! : name, value]) : null;
+  if (!isColorish(value, ctx)) return clearsColor(name, value) ? CUSTOM_ROLES.map((role) => [role ? roleVarName(name, role)! : name, value]) : null;
   const decls: [string, string][] = [
     [name, rewriteCustom(value, roleFromName(name), ctx)],
-    [roleVarName(name, 'bg')!, asBg],
-    [roleVarName(name, 'text')!, asText],
+    [roleVarName(name, 'bg')!, rewriteCustom(value, 'bg', ctx)],
+    [roleVarName(name, 'text')!, rewriteCustom(value, 'text', ctx)],
     [roleVarName(name, 'border')!, rewriteCustom(value, 'border', ctx)],
   ];
-  // Shadow copies also serve translucent fills of modal backdrops (see mirror.ts).
-  if (/\d(px|rem|em)\b|shadow|backdrop|overlay|scrim|rgba|hsla|\/|#[0-9a-f]{8}\b/i.test(name + value)) {
-    decls.push([roleVarName(name, 'shadow')!, rewriteCustom(value, 'shadow', ctx)]);
-  }
+  if (SHADOWISH.test(name + value)) decls.push([roleVarName(name, 'shadow')!, rewriteCustom(value, 'shadow', ctx)]);
   return decls;
+}
+
+// --- Which copies are needed ---------------------------------------------------
+// Design systems define thousands of tokens, most of them unused on any one
+// page or used in a single role. Every custom property on the root element is
+// inherited by, and resolved for, the whole page, so stylesheets only get the
+// copies something refers to.
+
+/** The kinds of a custom property's copies: '' is the property itself. */
+export const COPIES = ['', 'b', 't', 'l', 's'] as const;
+export type Copy = (typeof COPIES)[number];
+const COPY_ROLES: Record<Exclude<Copy, ''>, Role> = { b: 'bg', t: 'text', l: 'border', s: 'shadow' };
+
+export const copyName = (name: string, copy: Copy): string => (copy ? `--dk-${copy}-${name.slice(2)}` : name);
+
+/** Which property and copy a variable name stands for. */
+export function parseCopy(name: string): [name: string, copy: Copy] {
+  const m = /^--dk-([btls])-/.exec(name);
+  return m ? [`--${name.slice(7)}`, m[1] as Copy] : [name, ''];
+}
+
+/** The value of one copy of a custom property, or null if the property has nothing to do with colors. */
+export function customCopy(name: string, value: string, copy: Copy, ctx: RewriteContext): string | null {
+  if (name.startsWith('--dk-')) return null;
+  if (!isColorish(value, ctx)) return clearsColor(name, value) ? value : null;
+  // A plain color used in a shadow's place (a fixed bar's background) counts by the property's name.
+  if (!copy || (copy === 's' && !SHADOWISH.test(name + value))) return rewriteCustom(value, roleFromName(name), ctx);
+  return rewriteCustom(value, COPY_ROLES[copy], ctx);
+}
+
+const REFERENCE = /var\((?:(--dk-[btls]-[^,)\s]+), var\(--[^,)\s]+|(--[^,)\s]+))/g;
+
+/** Variables a rewritten value depends on (a copy's fallback to the original doesn't count). */
+export function references(text: string): string[] {
+  if (!text.includes('var(')) return [];
+  const out: string[] = [];
+  for (const m of text.matchAll(REFERENCE)) out.push(m[1] ?? m[2]);
+  return out;
 }

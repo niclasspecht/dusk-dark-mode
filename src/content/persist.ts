@@ -1,3 +1,4 @@
+import { references } from '../color/value.ts';
 import type { SheetMirror } from './mirror.ts';
 
 declare const __DEBUG__: boolean;
@@ -27,7 +28,7 @@ const MAX_AGE = 7 * 24 * 3600;
 /** Entries a site keeps (shared by all its pages). */
 const SITE_ENTRIES = 80;
 
-type Packed = [string, string, number, 0 | 1, Record<string, number>, string[], string[]];
+type Packed = [string, string, number, 0 | 1, Record<string, number>, string[], string[], refs: string, omitted: string];
 
 interface Stored {
   /** Dusk version + palette the mirrors were made for. */
@@ -50,12 +51,33 @@ export function hash(text: string): string {
   return (h >>> 0).toString(36);
 }
 
+/** Property names grouped by which of their copies are missing. */
+function packOmitted(omitted: Map<string, number>): string {
+  const groups = new Map<number, string[]>();
+  for (const [name, bits] of omitted) {
+    const g = groups.get(bits);
+    if (g) g.push(name);
+    else groups.set(bits, [name]);
+  }
+  return [...groups].map(([bits, names]) => `${bits} ${names.join(' ')}`).join('|');
+}
+
+function unpackOmitted(text: string): Map<string, number> {
+  const out = new Map<string, number>();
+  if (text)
+    for (const group of text.split('|')) {
+      const [bits, ...names] = group.split(' ');
+      for (const n of names) out.set(n, Number(bits));
+    }
+  return out;
+}
+
 function pack(m: SheetMirror): Packed {
-  return [m.transform, m.native, m.nativeWeight, m.full ? 1 : 0, m.classThemes, m.maskIcons, m.imageIcons];
+  return [m.transform, m.native, m.nativeWeight, m.full ? 1 : 0, m.classThemes, m.maskIcons, m.imageIcons, [...new Set(references(m.transform))].join(' '), packOmitted(m.omitted)];
 }
 
 function unpack(p: Packed): SheetMirror {
-  return { transform: p[0], native: p[1], nativeWeight: p[2], full: p[3] === 1, classThemes: p[4], maskIcons: p[5], imageIcons: p[6] };
+  return { tree: null, refs: p[7] ? p[7].split(' ') : [], omitted: unpackOmitted(p[8]), transform: p[0], native: p[1], nativeWeight: p[2], full: p[3] === 1, classThemes: p[4], maskIcons: p[5], imageIcons: p[6] };
 }
 
 async function gzip(text: string): Promise<string> {

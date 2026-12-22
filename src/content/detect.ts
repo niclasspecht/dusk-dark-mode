@@ -153,7 +153,9 @@ export function sampleViewport(originalBackground?: (el: Element) => string | nu
         let l: number | null = canvas;
         let fromCanvas = true;
         let media = false;
-        const stack = document.elementsFromPoint(x, y);
+        // The topmost element mostly settles it; the whole stack costs a full hit test.
+        const top = document.elementFromPoint(x, y);
+        const stack = top && hitFor(top) ? [top] : document.elementsFromPoint(x, y);
         // Nothing but <html>/<body> at this spot: no content rendered here (yet).
         const bare = !stack[0] || stack[0] === document.documentElement || stack[0] === document.body;
         for (const el of stack) {

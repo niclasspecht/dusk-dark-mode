@@ -2,6 +2,7 @@ import { parseColor } from '../color/parse.ts';
 import { IMAGE_ATTR, type ImageFixer } from './images.ts';
 import { isSmallIcon } from './backdrop.ts';
 import { MASK_SHADE } from './mirror.ts';
+import { write } from './write.ts';
 
 /**
  * Icons drawn by CSS instead of <img>:
@@ -211,7 +212,9 @@ function query(node: ParentNode, sel: string): Element[] {
 }
 
 function addToken(el: Element, attr: string, token: string): void {
-  const value = el.getAttribute(attr);
-  if (!value) el.setAttribute(attr, token);
-  else if (!value.split(' ').includes(token)) el.setAttribute(attr, `${value} ${token}`);
+  write(() => {
+    const value = el.getAttribute(attr);
+    if (!value) el.setAttribute(attr, token);
+    else if (!value.split(' ').includes(token)) el.setAttribute(attr, `${value} ${token}`);
+  });
 }

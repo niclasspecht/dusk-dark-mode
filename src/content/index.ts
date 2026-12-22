@@ -125,7 +125,9 @@ contrast.cover = (src, img) => images.cover(src, img);
 /** Dark backgrounds for parts a site's own dark theme forgot (see patchLeftovers). */
 const patches = new CSSStyleSheet();
 const docScope = new Scope(registry, document, [base, art, images.sheet, patches]);
-const inline = new InlineStyler(getCtx);
+const inline = new InlineStyler(getCtx, (text) => {
+  if (registry.use(text)) scheduleSync(docScope);
+});
 const rootSwitch = new RootSwitch();
 
 // --- Scopes (document + open shadow roots) ------------------------------------
@@ -317,6 +319,7 @@ function apply(next: ActiveMode, switchKey: string | null = null): void {
         inline.processTree(root);
         images.scan(root);
       }
+      registry.settle(); // copies of variables only inline styles use
     }
     if (next !== 'transform' && prev === 'transform') {
       inline.restoreAll(roots());
@@ -518,48 +521,65 @@ const hueDistance = (a: number, b: number) => Math.abs(((a - b + 540) % 360) - 1
 
 // --- Analysis -----------------------------------------------------------------
 
-const noTransitions = new CSSStyleSheet();
-noTransitions.replaceSync('*,*::before,*::after{transition:none!important}');
-registry.own(noTransitions);
-
 /**
- * Run style experiments without CSS transitions. Otherwise a page that
- * animates background-color reports the old color right after a switch,
- * and switching back would play a visible fade.
+ * End the CSS transitions a style switch of Dusk's just started. Otherwise a
+ * page that animates background-color reports the old color right after the
+ * switch, and switching back would play a visible fade. (A stylesheet with
+ * `* { transition: none }` would do too, but putting it on and taking it off
+ * recalculates the style of the whole page twice.)
  */
-function withoutTransitions<T>(fn: () => T): T {
-  document.adoptedStyleSheets = [...document.adoptedStyleSheets, noTransitions];
-  try {
-    return fn();
-  } finally {
-    // Settle the final styles while transitions are still off, so nothing animates afterwards.
-    void document.documentElement.offsetHeight;
-    document.adoptedStyleSheets = document.adoptedStyleSheets.filter((s) => s !== noTransitions);
+function skipTransitions(): void {
+  // An inherited color starts the next element's transition once the first one ended.
+  for (let round = 0; round < 4; round++) {
+    let ended = 0;
+    let n = 0;
+    for (const root of roots()) {
+      if (++n > 200) break;
+      for (const a of root.getAnimations()) {
+        if (!(a instanceof CSSTransition) || (typeof a.currentTime === 'number' && a.currentTime > 0)) continue;
+        a.cancel();
+        ended++;
+      }
+    }
+    if (!ended) return;
   }
 }
 
 /** Look at the page as it is without Dusk, all within this task (no flicker). */
 function sampleOriginal(): Sample {
-  return withoutDusk(() => sampleViewport(originalBackground));
+  return withoutDusk((background) => sampleViewport(background));
 }
 
 const originalBackground = (el: Element) => inline.originalBackground(el);
 
-/** Run `fn` with all of Dusk's styles off and without transitions, within this task. */
-function withoutDusk<T>(fn: () => T): T {
+/**
+ * Run `fn` with all of Dusk's styles off, within this task. It gets a
+ * function that tells the page's own background color of an element, where
+ * that isn't the computed one.
+ */
+function withoutDusk<T>(fn: (background: (el: Element) => string | null) => T): T {
   // Nothing of Dusk's is on the page yet (first analysis of a first visit):
-  // the page is already original. Each extra stylesheet switch would cost a
-  // style recalculation of the whole page, so only pay for what's needed.
-  if (isTop && mode === 'off') return transitionsRunning() ? withoutTransitions(fn) : fn();
-  return withoutTransitions(() => withoutDuskStyles(fn));
+  // the page is already original. It may be fading its own theme in, though:
+  // what counts is where that ends.
+  if (isTop && mode === 'off') {
+    const ends = fadeTargets();
+    return fn((el) => ends.get(el) ?? originalBackground(el));
+  }
+  return withoutDuskStyles(() => {
+    skipTransitions();
+    return fn(originalBackground);
+  });
 }
 
-/** Is the page itself animating colors right now (theme fades while loading)? */
-function transitionsRunning(): boolean {
-  // (Sliding carousels and the like don't change what is measured.)
-  return document
-    .getAnimations()
-    .some((a) => a instanceof CSSTransition && a.playState === 'running' && /color|background|opacity|visibility/.test(a.transitionProperty));
+/** Elements whose background color is in transition, with the color they end up in. */
+function fadeTargets(): Map<Element, string> {
+  const out = new Map<Element, string>();
+  for (const a of document.getAnimations()) {
+    if (!(a instanceof CSSTransition) || a.transitionProperty !== 'background-color' || !(a.effect instanceof KeyframeEffect)) continue;
+    const end = a.effect.getKeyframes().at(-1)?.backgroundColor;
+    if (a.effect.target && !a.effect.pseudoElement && typeof end === 'string') out.set(a.effect.target, end);
+  }
+  return out;
 }
 
 function withoutDuskStyles<T>(fn: () => T): T {
@@ -577,6 +597,7 @@ function withoutDuskStyles<T>(fn: () => T): T {
     for (const scope of scopes()) scope.setDisabled(false);
     restoreSwitch();
     themeObserver.takeRecords();
+    skipTransitions();
   }
 }
 
@@ -615,9 +636,17 @@ function lookForNative(): void {
   if (!tried || tried === nativeTried || tried === saved?.n || looksForNative >= 2) return;
   looksForNative++;
   trustSaved = false;
-  scheduleEvaluate(0);
+  if (!lastSample) return scheduleEvaluate(0);
+  if (lastSample.points < NATIVE_MIN_POINTS) return;
+  // That the page is bright is known from the first look: only try the theme.
+  const why = reason;
+  const theme = tryNative(lastSample);
+  if (theme !== undefined) setState('native', why === 'site-on' ? why : 'native', anchor, theme);
+  else setState('transform', why, anchor);
 }
 let looksForNative = 0;
+/** What the last full look at the page without Dusk found. */
+let lastSample: Sample | null = null;
 
 /**
  * Try the page's own dark theme: first its prefers-color-scheme rules, then
@@ -637,6 +666,11 @@ function tryNative(sample: Sample): string | null | undefined {
     return undefined;
   }
   if (mode !== 'native' && nativeVerdict?.signature === signature) return nativeVerdict.theme;
+  // Hardly anything but pictures on screen: a trial couldn't show a difference.
+  if (sample.points < NATIVE_MIN_POINTS) {
+    nativeTried = tried;
+    return undefined;
+  }
   // Tried on an earlier visit with the same candidates and none made the page dark.
   if (mode !== 'native' && saved?.n === tried) return undefined;
   // Already in the site's dark theme: just confirm it still looks dark.
@@ -645,29 +679,27 @@ function tryNative(sample: Sample): string | null | undefined {
     if (looksNativeDark(now)) return rootSwitch.key;
   }
 
-  const prev = mode;
-  const prevSwitch = rootSwitch.key;
-  return withoutTransitions(() => {
-    let theme: string | null | undefined;
-    for (const candidate of candidates) {
-      apply('native', candidate);
-      const trial = sampleViewport(undefined, { brand: false });
-      if (__DEBUG__) {
-        const log = JSON.parse(document.documentElement.dataset.duskTrials ?? '[]');
-        log.push({ candidate, light: trial.lightRatio, themes: docScope.classThemes(), weight });
-        document.documentElement.dataset.duskTrials = JSON.stringify(log);
-      }
-      // Too few judged points (a page made of images) can't prove anything.
-      if (looksNativeDark(trial)) {
-        theme = candidate;
-        break;
-      }
+  // (When none of them works, Dusk's own theme goes on next: going back to
+  // the state before would only cost another style recalculation.)
+  let theme: string | null | undefined;
+  for (const candidate of candidates) {
+    apply('native', candidate);
+    skipTransitions();
+    const trial = sampleViewport(undefined, { brand: false, coarse: true });
+    if (__DEBUG__) {
+      const log = JSON.parse(document.documentElement.dataset.duskTrials ?? '[]');
+      log.push({ candidate, light: trial.lightRatio, themes: docScope.classThemes(), weight });
+      document.documentElement.dataset.duskTrials = JSON.stringify(log);
     }
-    nativeVerdict = { signature, theme };
-    nativeTried = theme === undefined ? tried : undefined;
-    if (theme === undefined) apply(prev, prevSwitch);
-    return theme;
-  });
+    // Too few judged points (a page made of images) can't prove anything.
+    if (looksNativeDark(trial)) {
+      theme = candidate;
+      break;
+    }
+  }
+  nativeVerdict = { signature, theme };
+  nativeTried = theme === undefined ? tried : undefined;
+  return theme;
 }
 
 /** Canvas lightness from which the page background itself counts as bright. */
@@ -690,7 +722,7 @@ function isBright(sample: Sample): boolean {
 /** A dark first screen on a white page (shop hero banners): judge the whole page instead. */
 function brightBelow(): boolean {
   if (document.documentElement.scrollHeight < innerHeight * 1.5) return false;
-  const { share, viewports } = withoutDusk(() => documentBright(originalBackground));
+  const { share, viewports } = withoutDusk((background) => documentBright(background));
   if (__DEBUG__) document.documentElement.dataset.duskBelow = String(Math.round(share * 100) / 100);
   // Mostly bright, or a dark hero and footer around more than a screenful of white.
   return share >= 0.65 || (share >= 0.35 && viewports >= 1.25);
@@ -721,6 +753,19 @@ function allowedNow(): StatusReason | null {
 let evaluated = false;
 /** The first analysis of a revisit may trust the remembered decision (see TRUST_SECONDS). */
 let trustSaved = false;
+
+/**
+ * The site's own dark theme was put on while the page was mostly empty, and
+ * now there is content: if that is plainly dark, the full analysis (which
+ * takes Dusk's styles off and on again) can be saved. Dusk's own theme makes
+ * every page dark, so what the page was before can't be told that way.
+ */
+function stillNative(): boolean {
+  const now = sampleViewport(undefined, { brand: false, coarse: true });
+  if (now.canvasShare > 0.7 || !looksNativeDark(now)) return false;
+  unsettled = false;
+  return true;
+}
 
 function evaluateNow(): void {
   if (!ready) return;
@@ -758,12 +803,14 @@ function evaluateNow(): void {
     }
     trustSaved = false;
   }
+  if (unsettled && siteMode === 'auto' && mode === 'native' && stillNative()) return;
   const sample = sampleOriginal();
   if (__DEBUG__) {
     const log = JSON.parse(document.documentElement.dataset.duskSamples ?? '[]');
     log.push({ t: Math.round(performance.now()), ...sample, mode, ready: document.readyState });
     document.documentElement.dataset.duskSamples = JSON.stringify(log);
   }
+  lastSample = sample;
   lightRatio = sample.lightRatio;
   // Mostly bare page background: the app may still be rendering, look again later.
   unsettled = sample.canvasShare > 0.7;
@@ -929,10 +976,15 @@ const observer = new MutationObserver((records) => {
 const LEAN: MutationObserverInit = { subtree: true, attributes: true, attributeFilter: ['media', 'disabled', 'rel'] };
 let lean = false;
 let sheetCount = -1;
+let linkCount = 0;
 let bodySeen = false;
 
+const headObserver = new MutationObserver((records) => {
+  for (const r of records) for (const n of r.addedNodes) if (n instanceof HTMLLinkElement) registry.prefetch(n);
+});
+
 function updateObserving(): void {
-  const wantLean = document.readyState === 'loading' && mode !== 'transform' && !firstVisit;
+  const wantLean = document.readyState === 'loading' && mode !== 'transform';
   if (wantLean === lean) return;
   lean = wantLean;
   observer.takeRecords();
@@ -942,6 +994,7 @@ function updateObserving(): void {
     requestAnimationFrame(pollSheets);
     return;
   }
+  headObserver.disconnect();
   // Catch up on what the lean phase skipped.
   if (mode !== 'off') {
     scheduleSync(null);
@@ -956,6 +1009,13 @@ function pollSheets(): void {
   if (n !== sheetCount) {
     sheetCount = n;
     if (mode !== 'off') scheduleSync(docScope);
+  }
+  if (firstVisit) {
+    const links = document.getElementsByTagName('link').length;
+    if (links !== linkCount) {
+      linkCount = links;
+      prefetchLinks();
+    }
   }
   if (document.body && !bodySeen) {
     bodySeen = true;
@@ -1156,6 +1216,54 @@ if (isTop) {
   setTimeout(releaseHold, HOLD_MAX_MS);
 }
 
+/** From this many colors in its prefers-color-scheme rules, a dark theme is the site's own, not a widget's. */
+const EAGER_NATIVE_WEIGHT = 30;
+let eagerSheets = -1;
+let eagerFetching = false;
+
+/**
+ * The stylesheets plainly bring a dark theme (prefers-color-scheme rules):
+ * switch it on before the page is laid out for the first time, like the
+ * browser would on a dark system. The analysis, which needs the page styled
+ * twice, is replaced by one look once there is content (see stillNative).
+ */
+function eagerNative(): boolean {
+  if (systemDark.matches || siteModeFor(settings, host) !== 'auto' || allowedNow()) return false;
+  // Something new to read? (Sheets from other servers arrive on their own.)
+  const n = document.styleSheets.length;
+  if (n === eagerSheets && !eagerFetching) return false;
+  eagerSheets = n;
+  // Dark already, by its own switch? (Not utility classes like `dark:bg-black`.)
+  const attrs = [document.documentElement, document.body].flatMap((el) => [...el.attributes]).filter((a) => !/dark/i.test(a.name));
+  if (attrs.some((a) => a.value.split(/\s+/).some((v) => /^([\w-]*[-_])?(dark|night)([-_](mode|theme|scheme))?$/i.test(v)))) return false;
+  docScope.sync(); // also starts fetching sheets it can't read
+  eagerFetching = registry.fetching;
+  if (docScope.nativeWeight() < EAGER_NATIVE_WEIGHT) return false;
+  // A theme switch on the root decides instead, unless it says to follow the system.
+  if (Object.values(docScope.classThemes()).some((c) => c >= SWITCH_MIN_SELECTORS) && !attrs.some((a) => /^(auto|system)$/i.test(a.value))) return false;
+  evaluated = true;
+  unsettled = true;
+  dropProvisional();
+  releaseHold();
+  setState('native', 'native', anchor);
+  return true;
+}
+
+let blankAt = 0;
+/** Nothing but <html> and <body> to see yet. */
+function isBlank(): boolean {
+  // Finding out lays the page out: ask again only once clearly more has arrived.
+  const n = document.body.getElementsByTagName('*').length;
+  if (n < 5 || n < blankAt * 1.5) return true;
+  blankAt = n;
+  let seen = 0;
+  for (const [fx, fy] of [[0.5, 0.05], [0.5, 0.3], [0.2, 0.5], [0.8, 0.5], [0.5, 0.8]]) {
+    const el = document.elementFromPoint(innerWidth * fx, innerHeight * fy);
+    if (el && el !== document.body && el !== document.documentElement) seen++;
+  }
+  return seen < 2; // a header alone doesn't tell either
+}
+
 /** Stylesheet links that arrived before the settings did. */
 function prefetchLinks(): void {
   document.querySelectorAll<HTMLLinkElement>('link[rel~="stylesheet" i]').forEach((l) => registry.prefetch(l));
@@ -1213,12 +1321,19 @@ async function init(): Promise<void> {
     // DOMContentLoaded (most pages start painting long before that).
     firstVisit = true;
     updateObserving();
+    // There are no frames while stylesheets block rendering, and that is when
+    // those of other servers have to be requested, to be there for the first one.
+    if (lean && document.head) headObserver.observe(document.head, { childList: true });
     showProvisional();
     // Deferred scripts run after readyState turns "interactive" but before
     // DOMContentLoaded, and the page already paints meanwhile.
     const early = () => {
-      if (!document.body) return requestAnimationFrame(early);
-      if (!evaluated) evaluate();
+      if (evaluated) return;
+      if (document.body && eagerNative()) return;
+      // An empty page (dark for now, see above) says nothing yet: wait for
+      // the frame that brings content, and decide before it is painted.
+      if (!document.body || (document.readyState === 'loading' && isBlank())) return requestAnimationFrame(early);
+      evaluate();
     };
     requestAnimationFrame(early);
     prefetchLinks();
@@ -1275,7 +1390,12 @@ async function init(): Promise<void> {
     // Embedded forms and widgets fetch their content after loading.
     if (!isTop) for (const t of [1000, 2200, 8000]) setTimeout(() => unsettled && evaluate(), t);
     // Remember the dark stylesheets for the next visit, when the page is quiet.
-    if (mirrorStore) setTimeout(() => idle(() => mode !== 'off' && void mirrorStore.save().catch(() => {})), 5000);
+    // Early, for readers who move on quickly, and again for what came late.
+    // What scrolling and menus needed on top is kept when the tab is left.
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden && mode !== 'off') void mirrorStore?.save().catch(() => {});
+    });
+    if (mirrorStore) for (const t of [1200, 6000]) setTimeout(() => idle(() => mode !== 'off' && void mirrorStore.save().catch(() => {})), t);
   };
   if (document.readyState !== 'complete') addEventListener('load', onLoad, { once: true });
   else onLoad();
