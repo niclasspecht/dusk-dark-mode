@@ -1,5 +1,5 @@
-import { formatColor } from '../color/convert.ts';
-import { classify, MAX_RECOLOR_PIXELS, recolorPixels, SIZE, type Measure } from '../color/pixels.ts';
+import { formatColor, oklchToRgb255 } from '../color/convert.ts';
+import { classify, coverGrid, MAX_RECOLOR_PIXELS, recolorPixels, SIZE, type Measure } from '../color/pixels.ts';
 import { parseColor } from '../color/parse.ts';
 import { decodeSvgDataUrl, recolorSvg, svgDataUrl } from '../color/svg.ts';
 import { transformArt, type Palette } from '../color/transform.ts';
@@ -18,6 +18,10 @@ import type { AnalyseImageResponse, FetchImageResponse, Message, RecolorImageRes
  *   speaker) get a soft light tile behind them, like shops do in their own
  *   dark themes, instead of vanishing into the page.
  *
+ * - Pale backdrops (a near-white gradient or texture with text on it) are
+ *   turned dark like the plain white they stand in for. contrast.ts finds
+ *   them, since it knows what text lies on.
+ *
  * Each image is measured once in a small canvas (96 px). Recolored versions
  * are generated as data: URLs and shown with `content: url()` on the <img>,
  * so the page's DOM, src and srcset stay untouched. Images the page can't
@@ -28,7 +32,15 @@ export const IMAGE_ATTR = 'data-dusk-img';
 
 export { classify, recolorPixels, type Kind, type Measure } from '../color/pixels.ts';
 
+/** What a picture looks like, coarsely: its size and a lightness/opacity grid (see coverGrid). */
+export interface Cover {
+  width: number;
+  height: number;
+  grid: string;
+}
+
 interface Analysis extends Measure {
+  cover?: Cover;
   /** SVG source, for crisp recoloring. */
   svg?: string;
   /** Drawable raster source with readable pixels. */
@@ -48,6 +60,7 @@ export function imageCss(p: Palette): string {
   return (
     `[${IMAGE_ATTR}~=invert]{${invert}}` +
     `[${IMAGE_ATTR}~=invert-before]::before,[${IMAGE_ATTR}~=invert-after]::after{${invert}}` +
+    `img[${IMAGE_ATTR}=paper]{filter:invert(${(1 - oklchToRgb255({ l: p.base, c: 0, h: 0, a: 1 })[0] / 255).toFixed(3)}) hue-rotate(180deg)!important}` +
     `img[${IMAGE_ATTR}=tile]{background-color:${tile}!important;border-radius:6px}`
   );
 }
@@ -167,12 +180,17 @@ export class ImageFixer {
       case 'invert':
         return 'invert';
       case 'tile':
+        // Small ones are icons (a bell, a bag): a plate behind them looks like a glitch.
+        if (img.clientWidth && Math.max(img.clientWidth, img.clientHeight) < 72) return null;
         if (!backdropWasLight(img, this.getPalette())) return null;
         // Logos (small or banner-shaped) look native recolored, like their
         // dark-mode variants; tiles are for product photos.
         if (isLogoSized(img)) return (await this.recolored(img, src, a, false)) ?? 'tile';
         return 'tile';
       case 'light':
+        // A white logo was never meant for a white page: it sits on something
+        // dark (often a neighbour laid under it, which the check below can't see).
+        if (isLogoSized(img)) return null;
         if (!backdropWasLight(img, this.getPalette())) return null;
         return this.recolored(img, src, a, true);
       case 'recolor':
@@ -203,23 +221,66 @@ export class ImageFixer {
       const m = classify(px.data, px.width);
       // Vector art is never a photo: shades of dark mean anti-aliased text, not a product shot.
       if (m.kind === 'tile') m.kind = 'recolor';
-      return { ...m, svg };
+      const cover = { width: original.naturalWidth, height: original.naturalHeight, grid: coverGrid(px.data, px.width) };
+      return { ...m, svg, cover };
     }
     if (/^https?:/.test(src)) {
       // Decoding and counting pixels happens in the service worker, off this thread.
       const res = (await chrome.runtime.sendMessage({ type: 'analyse-image', url: src } satisfies Message)) as AnalyseImageResponse;
       if (!res?.ok || !res.kind) return null;
-      return { kind: res.kind, dark: res.dark ?? 0, light: res.light, remote: { url: src, width: res.width ?? 0, height: res.height ?? 0 } };
+      const width = res.width ?? 0;
+      const height = res.height ?? 0;
+      return { kind: res.kind, dark: res.dark ?? 0, light: res.light, remote: { url: src, width, height }, cover: { width, height, grid: res.grid ?? '' } };
     }
     if (img) {
       try {
         const px = this.pixels(img, img.naturalWidth, img.naturalHeight);
-        return { ...classify(px.data, px.width), raster: img };
+        const cover = { width: img.naturalWidth, height: img.naturalHeight, grid: coverGrid(px.data, px.width) };
+        return { ...classify(px.data, px.width), raster: img, cover };
       } catch {
         // Tainted canvas (blob: from another origin): nothing more to do.
       }
     }
     return null;
+  }
+
+  private covers = new Map<string, Promise<Cover | null>>();
+
+  /**
+   * How light and how see-through a picture is, for text lying on it. A
+   * picture the page can read itself is measured from its decoded pixels
+   * (scaled down off the main thread), without downloading it again.
+   */
+  cover(src: string, img?: HTMLImageElement): Promise<Cover | null> {
+    let c = this.covers.get(src);
+    if (!c) {
+      if (this.covers.size >= MAX_IMAGES) return Promise.resolve(null);
+      c = this.measureCover(src, img).catch(() => null);
+      this.covers.set(src, c);
+    }
+    return c;
+  }
+
+  private async measureCover(src: string, img?: HTMLImageElement): Promise<Cover | null> {
+    if (img?.naturalWidth && !SVG_URL.test(src)) {
+      try {
+        const { naturalWidth: width, naturalHeight: height } = img;
+        const scale = Math.min(1, 64 / Math.max(width, height));
+        const w = Math.max(1, Math.round(width * scale));
+        const h = Math.max(1, Math.round(height * scale));
+        const bm = await createImageBitmap(img, { resizeWidth: w, resizeHeight: h, resizeQuality: 'low' });
+        const ctx = this.context(w, h);
+        ctx.clearRect(0, 0, w, h);
+        ctx.drawImage(bm, 0, 0);
+        bm.close();
+        return { width, height, grid: coverGrid(ctx.getImageData(0, 0, w, h).data, w) };
+      } catch {
+        // From another server: its pixels are off limits here (and the canvas is tainted now).
+        this.canvas = null;
+      }
+    }
+    const a = await this.analyse(src, img);
+    return a?.cover?.grid ? a.cover : null;
   }
 
   private async fetchData(src: string): Promise<string | null> {
@@ -330,8 +391,9 @@ export function backdropWasLight(el: Element, p: Palette): boolean {
 
 /** Small or wide-and-short images: logos and wordmarks rather than photos. */
 function isLogoSized(img: HTMLImageElement): boolean {
-  const w = img.naturalWidth;
-  const h = img.naturalHeight;
+  // As shown on the page (logos are often shipped several times larger).
+  const w = img.clientWidth || img.naturalWidth;
+  const h = img.clientHeight || img.naturalHeight;
   if (!w || !h) return false;
   return h <= 96 || (w / h >= 2.5 && h <= 160);
 }

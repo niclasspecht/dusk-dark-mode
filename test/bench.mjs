@@ -2,17 +2,18 @@
 // comparing Chromium's own counters (main-thread task time, script, style
 // recalculation, layout, JS heap). Includes everything Dusk causes, also
 // the browser's work to apply its stylesheets.
-//   node test/bench.mjs [--runs=3] [urls…]
+//   node test/bench.mjs [--runs=3] [--ext=DIR] [urls…]
 import puppeteer from 'puppeteer-core';
 import { existsSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
-const ext = join(root, 'dist');
 const executablePath =
   process.env.CHROME_PATH ?? ['/usr/bin/helium-browser', '/usr/bin/chromium', '/usr/bin/google-chrome'].find(existsSync);
 const args = process.argv.slice(2);
+/** Another build to measure, e.g. an older version. */
+const ext = args.find((a) => a.startsWith('--ext='))?.slice(6) ?? join(root, 'dist');
 const runs = Number(args.find((a) => a.startsWith('--runs='))?.slice(7) ?? 3);
 const urls = args.filter((a) => a.startsWith('http'));
 if (!urls.length)
@@ -45,18 +46,20 @@ async function measure(withExt, url) {
   });
   const out = [];
   try {
+    // Extensions reload pages opened while the browser is still starting.
+    await sleep(2500);
     for (const pass of ['first', 'again']) {
       const page = await browser.newPage();
       const client = await visit(page);
       try {
         await page.goto(url, { waitUntil: 'load', timeout: 30000 });
       } catch {}
-      await sleep(3000);
+      await sleep(1800);
       for (let i = 0; i < 3; i++) {
         await page.evaluate(() => scrollBy(0, innerHeight));
-        await sleep(600);
+        await sleep(400);
       }
-      await sleep(2000);
+      await sleep(1000);
       const { metrics } = await client.send('Performance.getMetrics');
       const m = Object.fromEntries(metrics.map((x) => [x.name, x.value]));
       out.push({ pass, ...Object.fromEntries(KEYS.map((k) => [k, m[k] * 1000])), heap: m.JSHeapUsedSize / 1e6 });

@@ -1,3 +1,4 @@
+import { gradientColor } from './backdrop.ts';
 import { parseColor } from '../color/parse.ts';
 
 /**
@@ -234,16 +235,9 @@ export function brandHue(): number | null {
 
 /**
  * Share of the whole document (not just the viewport) that sits on a bright
- * background, weighted by area. Used when the first screen is a dark hero
- * banner but the page below is white. Images are left out.
- */
-export function documentBrightShare(originalBackground?: (el: Element) => string | null, opts: { skipFixed?: boolean } = {}): number {
-  return documentBright(originalBackground, opts).share;
-}
-
-/**
- * Bright share of the whole page (see documentBrightShare), plus the bright
- * area in viewports. With skipFixed, fixed layers (consent banners, sticky
+ * background, weighted by area, plus the bright area in viewports. Used when
+ * the first screen is a dark hero banner but the page below is white. Images
+ * are left out. With skipFixed, fixed layers (consent banners, sticky
  * headers, chat bubbles) are left out.
  */
 export function documentBright(
@@ -306,20 +300,75 @@ export function brightBars(): HTMLElement[] {
   const rows = Math.ceil((h * 0.5) / 20);
   for (let row = 0; row < rows; row++) {
     const y = (row + 0.5) * 20;
-    for (const x of [w * 0.25, w * 0.5, w * 0.75]) {
-      let el = document.elementFromPoint(x, y);
-      for (let depth = 0; el && depth < 6; depth++, el = el.parentElement) {
-        if (MEDIA_TAGS.has(el.tagName) || el === document.body || el === document.documentElement || seen.has(el)) break;
-        seen.add(el);
-        const c = parseColor(getComputedStyle(el).backgroundColor);
-        if (!c || c.a < OPAQUE) continue;
-        if (c.l >= 0.88 && c.c < 0.05 && el instanceof HTMLElement) {
-          const r = el.getBoundingClientRect();
-          if (r.width >= w * 0.5 && r.height <= h * 0.2) found.add(el);
-        }
+    // Anything at least half as wide as the window crosses its middle.
+    let el = document.elementFromPoint(w * 0.5, y);
+    for (let depth = 0; el && depth < 6; depth++, el = el.parentElement) {
+      if (MEDIA_TAGS.has(el.tagName) || el === document.body || el === document.documentElement || seen.has(el)) break;
+      seen.add(el);
+      const c = parseColor(getComputedStyle(el).backgroundColor);
+      if (!c || c.a < OPAQUE) continue;
+      if (c.l >= 0.88 && c.c < 0.05 && el instanceof HTMLElement) {
+        const r = el.getBoundingClientRect();
+        if (r.width >= w * 0.5 && r.height <= h * 0.2) found.add(el);
+      }
+      break;
+    }
+  }
+  return [...found];
+}
+
+/** Where dialogs, consent bars and chat bubbles sit. */
+const FLOAT_SPOTS = [
+  [0.5, 0.5],
+  [0.5, 0.95],
+  [0.1, 0.9],
+  [0.9, 0.9],
+  [0.96, 0.94],
+  [0.5, 0.05],
+  [0.9, 0.12],
+];
+
+/**
+ * Bright boxes floating over a site's own dark theme: consent dialogs and
+ * chat bubbles usually come from another vendor who never heard of the
+ * theme. Returns the box and every neutral bright surface inside it.
+ */
+export function brightDialogs(shadowOf: (el: Element) => ShadowRoot | null): HTMLElement[] {
+  const found = new Set<HTMLElement>();
+  const seen = new Set<Element>();
+  const isBright = (el: Element) => {
+    const cs = getComputedStyle(el);
+    // Soft gradients count by their average color.
+    const c = cs.backgroundImage.includes('gradient(') ? gradientColor(cs.backgroundImage)?.color : parseColor(cs.backgroundColor);
+    return !!c && c.a >= OPAQUE && c.l >= 0.88 && c.c < 0.05;
+  };
+  for (const [fx, fy] of FLOAT_SPOTS) {
+    let outer: HTMLElement | null = null;
+    let floats = false;
+    const x = innerWidth * fx;
+    const y = innerHeight * fy;
+    let el = document.elementFromPoint(x, y);
+    // Consent tools hide in shadow roots.
+    for (let inner = el; inner; ) {
+      inner = shadowOf(inner)?.elementFromPoint(x, y) ?? null;
+      if (!inner || inner === el) break;
+      el = inner;
+    }
+    for (; el && el !== document.body; el = el.parentElement ?? ((el.getRootNode() as ShadowRoot).host || null)) {
+      if (seen.has(el)) break;
+      seen.add(el);
+      if (el instanceof HTMLElement && !MEDIA_TAGS.has(el.tagName) && isBright(el)) outer = el;
+      const { position } = getComputedStyle(el);
+      if (position === 'fixed' || el.getAttribute('role') === 'dialog' || el.tagName === 'DIALOG') {
+        floats = true;
         break;
       }
     }
+    if (!outer || !floats || found.has(outer)) continue;
+    const inside = outer.querySelectorAll<HTMLElement>('div,section,header,footer,main,ul,li,p,form,label,button,input,select,textarea,a');
+    if (inside.length > 600) continue;
+    found.add(outer);
+    for (const el of inside) if (isBright(el)) found.add(el);
   }
   return [...found];
 }

@@ -1,6 +1,6 @@
 import { hslToSrgb, oklchToRgb255, srgbToOklch } from './convert.ts';
 import { isColorFunction, isNamedColor, parseColor } from './parse.ts';
-import { decodeSvgDataUrl, DECORATION_SIZE, recolorSvg, svgDataUrl, svgSize } from './svg.ts';
+import { decodeSvgDataUrl, isDecoration, recolorSvg, svgDataUrl } from './svg.ts';
 import { transformColorString, transformOklch, type Palette, type Role } from './transform.ts';
 
 /**
@@ -126,6 +126,10 @@ function rewriteFunction(name: string, inner: string, whole: string, role: Role,
     const roleName = varName.startsWith('--') ? roleVarName(varName, role) : null;
     return roleName ? `var(${roleName}, var(${varName}${fb}))` : `var(${varName}${fb})`;
   }
+  // Dusk switches the page to the dark color scheme, where light-dark() picks
+  // the site's dark value: that one isn't ours to map. Dusk's theme is made
+  // from the light design (a site whose own dark values work gets those, in native mode).
+  if (lower === 'light-dark') return rewrite(splitFirstComma(inner)[0].trim(), role, ctx);
   if (isColorFunction(lower)) {
     const mapped = transformColorString(whole, role, ctx.palette) ?? withVarAlpha(lower, inner, role, ctx);
     if (mapped) return mapped;
@@ -195,7 +199,7 @@ function rewriteUrl(inner: string, whole: string, ctx: RewriteContext): string {
   }
   const svg = decodeSvgDataUrl(s);
   if (!svg) return whole;
-  const out = recolorSvg(svg, ctx.palette, { mapLight: svgSize(svg) >= DECORATION_SIZE });
+  const out = recolorSvg(svg, ctx.palette, { mapLight: isDecoration(svg) });
   return out === svg ? whole : `url("${svgDataUrl(out)}")`;
 }
 
@@ -282,6 +286,19 @@ function rewriteCustom(value: string, role: Role, ctx: RewriteContext): string {
   return out;
 }
 
+const CUSTOM_ROLES = [null, 'bg', 'text', 'border', 'shadow'] as const;
+
+/**
+ * Values without a color of their own that still take one away: an outline
+ * button setting its fill variable to `transparent`. They must be repeated,
+ * or the color they override would come back through the mirror.
+ */
+function clearsColor(name: string, value: string): boolean {
+  const v = value.trim();
+  if (/^(transparent|currentcolor)$/i.test(v) || parseColor(v)?.a === 0) return true;
+  return /^(none|initial|inherit|unset|revert|0 0( 0){0,2}( #0000)?)$/i.test(v) && /colou?r|bg|background|fill|stroke|border|shadow|surface|text/i.test(name);
+}
+
 /**
  * Mirror one custom property declaration. Returns the declarations to emit
  * (the property itself plus role copies), or null if it holds no color.
@@ -292,7 +309,7 @@ export function mirrorCustomProperty(name: string, value: string, ctx: RewriteCo
   // Vivid mid-tones (brand blues and reds) stay the same as a fill, but not as text.
   const asText = rewriteCustom(value, 'text', ctx);
   const isColorish = asBg !== value || asText !== value || value.includes('var(');
-  if (!isColorish) return null;
+  if (!isColorish) return clearsColor(name, value) ? CUSTOM_ROLES.map((role) => [role ? roleVarName(name, role)! : name, value]) : null;
   const decls: [string, string][] = [
     [name, rewriteCustom(value, roleFromName(name), ctx)],
     [roleVarName(name, 'bg')!, asBg],

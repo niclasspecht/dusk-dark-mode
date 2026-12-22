@@ -242,8 +242,17 @@ export class SheetRegistry {
         this.generation++;
         this.onAsyncUpdate();
       },
-      () => this.fetched.set(href, 'failed'),
+      () => {
+        this.fetched.set(href, 'failed');
+        this.onAsyncUpdate();
+      },
     );
+  }
+
+  /** Stylesheets still on their way from other servers. */
+  get fetching(): boolean {
+    for (const v of this.fetched.values()) if (v === 'pending') return true;
+    return false;
   }
 
   /** Counts mirror sheets rewritten (styles that arrived or changed). */

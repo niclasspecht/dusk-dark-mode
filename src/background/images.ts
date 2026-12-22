@@ -1,4 +1,4 @@
-import { classify, MAX_RECOLOR_PIXELS, recolorPixels, SIZE, type Measure } from '../color/pixels.ts';
+import { classify, coverGrid, MAX_RECOLOR_PIXELS, recolorPixels, SIZE, type Measure } from '../color/pixels.ts';
 import type { Palette } from '../color/transform.ts';
 
 /**
@@ -42,6 +42,8 @@ function bitmap(url: string): Promise<ImageBitmap> {
 }
 
 export interface RemoteMeasure extends Measure {
+  /** Where the picture is light and where it is see-through (see coverGrid). */
+  grid: string;
   width: number;
   height: number;
 }
@@ -53,7 +55,7 @@ export interface RemoteMeasure extends Measure {
 // publish it under a new URL, and entries expire after a week anyway.
 
 const TTL = 7 * 24 * 3600 * 1000;
-const ANALYSIS_KEY = 'imageAnalysis2';
+const ANALYSIS_KEY = 'imageAnalysis3';
 const MAX_ANALYSES = 3000;
 const RECOLOR_CACHE = 'dusk-recolor-v1';
 
@@ -115,7 +117,8 @@ async function measure(url: string): Promise<RemoteMeasure> {
   const h = Math.max(1, Math.round(bm.height * scale));
   const ctx = new OffscreenCanvas(w, h).getContext('2d', { willReadFrequently: true })!;
   ctx.drawImage(bm, 0, 0, w, h);
-  return { ...classify(ctx.getImageData(0, 0, w, h).data, w), width: bm.width, height: bm.height };
+  const { data } = ctx.getImageData(0, 0, w, h);
+  return { ...classify(data, w), grid: coverGrid(data, w), width: bm.width, height: bm.height };
 }
 
 async function render(url: string, palette: Palette, mapLight: boolean): Promise<string> {

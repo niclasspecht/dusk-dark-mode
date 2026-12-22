@@ -356,3 +356,77 @@ test('relative url()s from a CDN stylesheet become absolute', async () => {
   assert.equal(absoluteUrls('.h{background:url(data:image/png;base64,AA)}', base), '.h{background:url(data:image/png;base64,AA)}');
   assert.equal(absoluteUrls('.h{mask:url(#m)}', base), '.h{mask:url(#m)}');
 });
+
+test('variables that clear a color are repeated, so the color they override stays away', () => {
+  const decls = Object.fromEntries(mirrorCustomProperty('--button-background', 'transparent', ctx())!);
+  assert.equal(decls['--button-background'], 'transparent');
+  assert.equal(decls['--dk-b-button-background'], 'transparent');
+  assert.equal(Object.fromEntries(mirrorCustomProperty('--card-shadow', 'none', ctx())!)['--dk-s-card-shadow'], 'none');
+  assert.equal(mirrorCustomProperty('--appearance', 'none', ctx()), null);
+});
+
+test('light-dark() is reduced to its mapped light value', () => {
+  const out = rewriteValue('light-dark(#fff, #0000ff)', 'bg', ctx());
+  assert.ok(!out.includes('light-dark'), out);
+  near(L(out), palette.base, 0.02);
+});
+
+test('a picture grid tells light from dark, solid from see-through, and paper from pictures', async () => {
+  const { coverAt, coverGrid, isPaper, GRID } = await import('../src/color/pixels.ts');
+  const n = 16;
+  const paint = (f: (x: number, y: number) => number[]) => {
+    const d = new Uint8ClampedArray(n * n * 4);
+    for (let y = 0; y < n; y++) for (let x = 0; x < n; x++) d.set(f(x, y), (y * n + x) * 4);
+    return coverGrid(d, n);
+  };
+  const half = paint((x) => (x < n / 2 ? [255, 255, 255, 255] : [0, 0, 0, 0]));
+  assert.equal(half.length, GRID * GRID * 2);
+  assert.deepEqual(coverAt(half, 0.1, 0.5), { l: 1, a: 1 });
+  assert.equal(coverAt(half, 0.9, 0.5).a, 0);
+  assert.equal(isPaper(half), false);
+  assert.equal(isPaper(paint(() => [235, 244, 250, 255])), true);
+  assert.equal(isPaper(paint((x, y) => (x === 0 && y < 4 ? [20, 20, 20, 255] : [255, 255, 255, 255]))), false);
+});
+
+test('background layers split at top-level commas only', async () => {
+  const { splitLayers } = await import('../src/content/backdrop.ts');
+  assert.equal(splitLayers('linear-gradient(rgb(0, 0, 0), rgba(0, 0, 0, 0)), url("a,b.png")').length, 2);
+});
+
+test('large square SVG art is decoration, wide wordmarks are not', async () => {
+  const { isDecoration } = await import('../src/color/svg.ts');
+  assert.equal(isDecoration('<svg width="600" height="500"></svg>'), true);
+  assert.equal(isDecoration('<svg width="600" height="80"></svg>'), false);
+});
+
+test('the original text color survives the mirror, at least as light or dark', async () => {
+  const { originalColorValue, readOriginalColor } = await import('../src/content/mirror.ts');
+  const read = (v: string) => readOriginalColor(v, palette.base);
+  assert.deepEqual(read(originalColorValue('#123456', ctx())), { color: parseColor('#123456'), exact: true });
+  assert.equal(read('').color!.l, 0);
+  const via = originalColorValue('var(--x)', ctx());
+  const resolved = (x: string) => read(via.replace(/var\(.*\)/, rewriteValue(x, 'bg', ctx())));
+  assert.ok(resolved('#fff').color!.l > 0.9);
+  assert.ok(resolved('#111').color!.l < 0.3);
+  assert.equal(resolved('#111').exact, false);
+});
+
+test('the area of SVG plates is told from their attributes', async () => {
+  const { shapeArea } = await import('../src/color/svg.ts');
+  const el = (tagName: string, a: Record<string, string>) => shapeArea({ tagName, getAttribute: (n: string) => a[n] ?? null });
+  assert.equal(el('rect', { width: '20', height: '10' }), 200);
+  assert.equal(el('path', { d: 'M0 0h24v24H0z' }), 576);
+  assert.equal(el('path', { d: 'M2,0H22a2 2 0 0 1 2 2V22a2,2,0,0,1-2,2H2a2 2 0 01-2-2V2A2 2 0 012 0z' }), 576);
+  assert.equal(el('path', { d: 'M1 1' + 'l1 1'.repeat(400) }), 0);
+});
+
+test('gradient text is colored like text, not like a surface', async () => {
+  const { mirrorDeclarations } = await import('../src/content/mirror.ts');
+  const props: Record<string, string> = { 'background-image': 'linear-gradient(#202020, #8f8f8f)', 'background-clip': 'text' };
+  const names = Object.keys(props);
+  const style = Object.assign([...names], { getPropertyValue: (n: string) => props[n] ?? '', getPropertyPriority: () => '' });
+  const { text } = mirrorDeclarations(style as unknown as CSSStyleDeclaration, ctx());
+  const first = /linear-gradient\((#[0-9a-f]+)/.exec(text)![1];
+  assert.ok(L(first) > 0.8, text);
+  assert.ok(text.includes('background-clip:text'));
+});

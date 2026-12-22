@@ -125,9 +125,16 @@ function mapBorder(c: Oklch, p: Palette): Oklch {
   return { l, ...chromaFor(c, p, 0.04, w), a: c.a };
 }
 
+/**
+ * Alpha of shadows and dimming layers: a little stronger, since the page is
+ * dark already, but the strongest ones less so, or the page behind a dialog
+ * would vanish in black.
+ */
+const dimmer = (a: number) => (a >= 0.95 ? a : Math.min(0.72, a * 1.25));
+
 function mapShadow(c: Oklch, p: Palette): Oklch {
   // Dark shadows stay; so do translucent mid grays (dimming layers).
-  if (c.l < 0.5 || (c.a < 1 && c.c < 0.03 && c.l < 0.7)) return { ...c, a: Math.min(1, c.a * 1.25) };
+  if (c.l < 0.5 || (c.a < 1 && c.c < 0.03 && c.l < 0.7)) return { ...c, a: dimmer(c.a) };
   return mapBg(c, p);
 }
 
@@ -137,7 +144,7 @@ function mapShadow(c: Oklch, p: Palette): Oklch {
  * become near-black.
  */
 function mapScrim(c: Oklch, p: Palette): Oklch {
-  if (c.c < 0.03 && c.l < 0.75) return { l: Math.min(c.l, 0.12), c: p.tint, h: p.hue, a: Math.min(1, c.a * 1.15) };
+  if (c.c < 0.03 && c.l < 0.75) return { l: Math.min(c.l, 0.12), c: p.tint, h: p.hue, a: dimmer(c.a) };
   return mapShadow(c, p);
 }
 

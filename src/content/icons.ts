@@ -1,5 +1,7 @@
 import { parseColor } from '../color/parse.ts';
 import { IMAGE_ATTR, type ImageFixer } from './images.ts';
+import { isSmallIcon } from './backdrop.ts';
+import { MASK_SHADE } from './mirror.ts';
 
 /**
  * Icons drawn by CSS instead of <img>:
@@ -21,7 +23,10 @@ export const ICON_ATTR = 'data-dusk-icon';
 export const ICON_CSS =
   `[${ICON_ATTR}~=self]{background-color:currentColor!important}` +
   `[${ICON_ATTR}~=before]::before{background-color:currentColor!important}` +
-  `[${ICON_ATTR}~=after]::after{background-color:currentColor!important}`;
+  `[${ICON_ATTR}~=after]::after{background-color:currentColor!important}` +
+  `[${ICON_ATTR}~=shade]{background-color:var(${MASK_SHADE})!important}` +
+  `[${ICON_ATTR}~=shade-before]::before{background-color:var(${MASK_SHADE})!important}` +
+  `[${ICON_ATTR}~=shade-after]::after{background-color:var(${MASK_SHADE})!important}`;
 
 type Part = 'self' | 'before' | 'after';
 
@@ -84,8 +89,12 @@ export class IconFixer {
   private pending = new Set<ParentNode>();
   private scheduled = false;
 
-  constructor(images: ImageFixer) {
+  private pageL: () => number;
+
+  /** @param pageL lightness of the dark page background (light surfaces end up at or above it) */
+  constructor(images: ImageFixer, pageL: () => number) {
     this.images = images;
+    this.pageL = pageL;
   }
 
   /** New icon selectors for a root (after its mirrors were rebuilt). Rescans if they changed. */
@@ -157,19 +166,31 @@ export class IconFixer {
     const mask = cs.maskImage || cs.webkitMaskImage;
     if (!mask || mask === 'none') return;
     const c = parseColor(cs.backgroundColor);
-    if (!c || c.a < 0.3 || c.l >= 0.5 || c.c >= 0.08) return;
+    if (!c || c.a < 0.3) return;
+    if (parseFloat(cs.width) >= 200 && parseFloat(cs.height) >= 120) {
+      // Not an icon: a pale shape in the background of a section.
+      const shade = parseColor(cs.getPropertyValue(MASK_SHADE).trim());
+      if (shade && shade.l >= this.pageL() - 0.01 && c.l >= 0.6 && c.c < 0.08) addToken(el, ICON_ATTR, part === 'self' ? 'shade' : `shade-${part}`);
+      return;
+    }
+    if (c.l >= 0.5 || c.c >= 0.08) return;
     addToken(el, ICON_ATTR, part);
   }
 
   private fixImage(el: Element, part: Part): void {
     if (!this.firstLook(el, `i${part}|`)) return;
-    if (!this.images.active || el instanceof HTMLImageElement || el.textContent?.trim()) return;
+    if (!this.images.active || el instanceof HTMLImageElement) return;
+    // The filter would also hit text drawn on top of the icon.
+    if (part === 'self' && el.textContent?.trim()) return;
     const cs = getComputedStyle(el, part === 'self' ? null : `::${part}`);
+    if (part !== 'self' && /[^\s"']/.test(cs.content.replace(/^(normal|none)$/, ''))) return;
     const url = /url\(\s*["']?([^"')]+)["']?\s*\)/.exec(cs.backgroundImage)?.[1];
     if (!url || url.startsWith('data:image/svg')) return;
     const w = parseFloat(cs.width) || (el as HTMLElement).offsetWidth;
     const h = parseFloat(cs.height) || (el as HTMLElement).offsetHeight;
-    if (!w || !h || w > MAX_ICON || h > MAX_ICON) return;
+    // An icon may sit in a taller box (a list row), drawn once at its own size.
+    const icon = isSmallIcon({ url, size: cs.backgroundSize, pos: '', repeat: cs.backgroundRepeat });
+    if (!w || !h || ((w > MAX_ICON || h > MAX_ICON) && !icon)) return;
     this.images.analyse(new URL(url, document.baseURI).href).then((a) => {
       if (!this.active || !a) return;
       if (a.kind === 'invert' || (a.kind === 'recolor' && a.dark >= 0.6)) {

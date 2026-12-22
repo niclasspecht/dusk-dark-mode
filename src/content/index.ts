@@ -12,13 +12,13 @@ import {
   THEMES,
   type Settings,
 } from '../shared/settings.ts';
-import { documentBright, documentBrightShare, sampleViewport, type Sample } from './detect.ts';
+import { documentBright, sampleViewport, type Sample } from './detect.ts';
 import { ContrastFixer, contrastCss } from './contrast.ts';
 import { ICON_CSS, IconFixer } from './icons.ts';
 import { imageCss, ImageFixer } from './images.ts';
 import { INLINE_ATTRIBUTES, InlineStyler } from './inline.ts';
 import { RootSwitch } from './root-switch.ts';
-import { brightBars } from './detect.ts';
+import { brightBars, brightDialogs } from './detect.ts';
 import { PATCH_ATTR } from './contrast.ts';
 import { parseColor } from '../color/parse.ts';
 import { findDarkOption, findToggle, selectorFor } from './toggle.ts';
@@ -105,7 +105,12 @@ let unsettled = true;
 let ctx: RewriteContext = createContext(buildPalette(settings, anchor, brand));
 
 const getCtx = () => ctx;
-const registry = new SheetRegistry(getCtx, () => scheduleSync(null));
+const registry = new SheetRegistry(getCtx, () => {
+  scheduleSync(null);
+  cssArrived = true;
+});
+/** Stylesheets from other servers came in: they may hold the site's own dark theme. */
+let cssArrived = false;
 // Dark stylesheets from earlier visits (top frame: ads and widgets in frames would churn it).
 const mirrorStore = isTop && host ? new MirrorStore(host) : null;
 registry.store = mirrorStore;
@@ -114,10 +119,12 @@ const base = new CSSStyleSheet();
 /** Element-level fixes shared by the document and all shadow roots (links, SVG, icons, images). */
 const art = new CSSStyleSheet();
 const images = new ImageFixer(() => ctx.palette);
-const icons = new IconFixer(images);
+const icons = new IconFixer(images, () => ctx.palette.base);
 const contrast = new ContrastFixer(() => ctx.palette);
-contrast.readOriginal = (els) => withoutDuskStyles(() => els.map((el) => (el.isConnected ? getComputedStyle(el).color : null)));
-const docScope = new Scope(registry, document, [base, art, images.sheet]);
+contrast.cover = (src, img) => images.cover(src, img);
+/** Dark backgrounds for parts a site's own dark theme forgot (see patchLeftovers). */
+const patches = new CSSStyleSheet();
+const docScope = new Scope(registry, document, [base, art, images.sheet, patches]);
 const inline = new InlineStyler(getCtx);
 const rootSwitch = new RootSwitch();
 
@@ -144,12 +151,18 @@ function scopeOf(node: Node): Scope {
   return (root instanceof ShadowRoot && shadowScopes.get(root)) || docScope;
 }
 
+/** Widgets often use closed roots; those are only reachable through the extension API. */
+function shadowOf(el: Element): ShadowRoot | null {
+  return el.shadowRoot ?? (el instanceof HTMLElement ? (chrome.dom?.openOrClosedShadowRoot(el) ?? null) : null);
+}
+
 function registerShadow(root: ShadowRoot): void {
   if (shadowScopes.has(root)) return;
-  const scope = new Scope(registry, root, [art, images.sheet]);
+  const scope = new Scope(registry, root, [art, images.sheet, patches]);
   shadowScopes.set(root, scope);
   shadowRefs.add(new WeakRef(scope));
   observer.observe(root, OBSERVE);
+  root.addEventListener('load', onAssetLoad, true); // load events stay inside their shadow root
   root.addEventListener('slotchange', (e) => {
     if (mode !== 'off' && e.target instanceof HTMLSlotElement) contrast.slotChanged(e.target);
   });
@@ -215,6 +228,10 @@ function scheduleSync(scope: Scope | null): void {
     const list = all ? [...scopes()] : ([...pendingScopes] as Scope[]);
     pendingScopes.clear();
     if (mode !== 'off') timed('sync', () => list.forEach(syncScope));
+    if (cssArrived && !registry.fetching) {
+      cssArrived = false;
+      lookForNative();
+    }
   };
   // rAF runs before the next paint; the timeout covers background tabs.
   requestAnimationFrame(run);
@@ -356,13 +373,10 @@ function dropProvisional(): void {
 // Some dark themes forget a bar or two (MediaMarkt keeps a white strip
 // under its header). Those get the page's own dark background.
 
-const patches = new CSSStyleSheet();
-registry.own(patches);
-
 function patchLeftovers(): void {
   clearPatches();
   if (mode !== 'native') return;
-  const bars = brightBars();
+  const bars = [...new Set([...brightBars(), ...brightDialogs(shadowOf)])];
   if (__DEBUG__) document.documentElement.dataset.duskPatch = String(bars.length);
   if (!bars.length) return;
   let bg = '';
@@ -378,10 +392,9 @@ function patchLeftovers(): void {
     const p = ctx.palette;
     bg = formatColor({ l: p.base, c: p.tint, h: p.hue, a: 1 });
   }
-  patches.replaceSync(`[${PATCH_ATTR}]{background-color:${bg}!important}`);
-  if (!document.adoptedStyleSheets.includes(patches)) document.adoptedStyleSheets = [...document.adoptedStyleSheets, patches];
+  patches.replaceSync(`[${PATCH_ATTR}]{background-color:${bg}!important}[${PATCH_ATTR}=flat]{background-image:none!important}`);
   for (const el of bars) {
-    el.setAttribute(PATCH_ATTR, '');
+    el.setAttribute(PATCH_ATTR, getComputedStyle(el).backgroundImage.includes('gradient(') ? 'flat' : '');
     contrast.rescan(el);
   }
 }
@@ -398,7 +411,7 @@ function schedulePatch(): void {
 }
 
 function clearPatches(): void {
-  for (const el of document.querySelectorAll(`[${PATCH_ATTR}]`)) el.removeAttribute(PATCH_ATTR);
+  for (const root of roots()) for (const el of root.querySelectorAll(`[${PATCH_ATTR}]`)) el.removeAttribute(PATCH_ATTR);
 }
 
 // --- Page backdrop ----------------------------------------------------------------
@@ -543,7 +556,10 @@ function withoutDusk<T>(fn: () => T): T {
 
 /** Is the page itself animating colors right now (theme fades while loading)? */
 function transitionsRunning(): boolean {
-  return document.getAnimations().some((a) => a instanceof CSSTransition && a.playState === 'running');
+  // (Sliding carousels and the like don't change what is measured.)
+  return document
+    .getAnimations()
+    .some((a) => a instanceof CSSTransition && a.playState === 'running' && /color|background|opacity|visibility/.test(a.transitionProperty));
 }
 
 function withoutDuskStyles<T>(fn: () => T): T {
@@ -565,11 +581,6 @@ function withoutDuskStyles<T>(fn: () => T): T {
 }
 
 /**
- * Try the page's own dark theme: first its prefers-color-scheme rules, then
- * root class/attribute switches. Returns the switch key that worked (null =
- * media rules alone), or undefined if nothing made the page dark.
- */
-/**
  * Did the site's own dark theme really take over? Mostly dark, enough of the
  * page measured, and no bright page background left showing: half-finished
  * dark themes darken their cards but leave the page white and the links in
@@ -580,8 +591,8 @@ function looksNativeDark(s: Sample): boolean {
   return !(s.canvas !== null && s.canvas >= BRIGHT_CANVAS && s.canvasSeen >= 0.04);
 }
 
-function tryNative(sample: Sample): string | null | undefined {
-  const weight = docScope.nativeWeight() + (sample.supportsDarkScheme ? NATIVE_MIN_WEIGHT : 0);
+/** Ways to switch on the site's own dark theme: null = its prefers-color-scheme rules, else a root switch. */
+function nativeCandidates(weight: number): (string | null)[] {
   const candidates: (string | null)[] = weight >= NATIVE_MIN_WEIGHT ? [null] : [];
   if (switchFights <= MAX_SWITCH_FIGHTS) {
     const switches = Object.entries(docScope.classThemes())
@@ -591,6 +602,31 @@ function tryNative(sample: Sample): string | null | undefined {
       .map(([k]) => k);
     candidates.push(...switches);
   }
+  return candidates;
+}
+
+/**
+ * All stylesheets are in now: does the site have a dark theme that wasn't
+ * known when Dusk's was put on? Then look again and prefer the site's.
+ */
+function lookForNative(): void {
+  if (mode !== 'transform' || nativePartial || toggling || siteModeFor(settings, host) === 'off') return;
+  const tried = nativeCandidates(docScope.nativeWeight()).map(String).join(',');
+  if (!tried || tried === nativeTried || tried === saved?.n || looksForNative >= 2) return;
+  looksForNative++;
+  trustSaved = false;
+  scheduleEvaluate(0);
+}
+let looksForNative = 0;
+
+/**
+ * Try the page's own dark theme: first its prefers-color-scheme rules, then
+ * root class/attribute switches. Returns the switch key that worked (null =
+ * media rules alone), or undefined if nothing made the page dark.
+ */
+function tryNative(sample: Sample): string | null | undefined {
+  const weight = docScope.nativeWeight() + (sample.supportsDarkScheme ? NATIVE_MIN_WEIGHT : 0);
+  const candidates = nativeCandidates(weight);
   if (!candidates.length) return undefined;
   // Switching modes just to test is not free, so remember the answer.
   const signature = `${weight}|${candidates.join(',')}`;
@@ -654,9 +690,10 @@ function isBright(sample: Sample): boolean {
 /** A dark first screen on a white page (shop hero banners): judge the whole page instead. */
 function brightBelow(): boolean {
   if (document.documentElement.scrollHeight < innerHeight * 1.5) return false;
-  const share = withoutDusk(() => documentBrightShare(originalBackground));
+  const { share, viewports } = withoutDusk(() => documentBright(originalBackground));
   if (__DEBUG__) document.documentElement.dataset.duskBelow = String(Math.round(share * 100) / 100);
-  return share >= 0.65;
+  // Mostly bright, or a dark hero and footer around more than a screenful of white.
+  return share >= 0.65 || (share >= 0.35 && viewports >= 1.25);
 }
 
 /** Run when the page is idle (but within a second): work that doesn't have to block loading. */
@@ -846,7 +883,11 @@ const observer = new MutationObserver((records) => {
     if (r.type === 'childList') {
       if (r.target instanceof HTMLStyleElement) changed.add(scopeOf(r.target));
       for (const n of r.addedNodes) {
-        if (!(n instanceof Element)) continue;
+        if (!(n instanceof Element)) {
+          // Text written into an element that was empty before (prices, counters).
+          if (active && n instanceof Text && !added.has(r.target)) contrast.textAdded(n);
+          continue;
+        }
         if (n instanceof HTMLLinkElement && (transform || firstVisit)) registry.prefetch(n);
         if (n === document.body) {
           if (mode === 'native') rootSwitch.retarget();
@@ -1032,22 +1073,20 @@ document.addEventListener(
   SHADOW_EVENT,
   (e) => {
     const hostEl = e.composedPath()[0];
-    if (hostEl instanceof Element && hostEl.shadowRoot) registerShadow(hostEl.shadowRoot);
+    const root = hostEl instanceof Element && shadowOf(hostEl);
+    if (root) registerShadow(root);
   },
   true,
 );
 
-document.addEventListener(
-  'load',
-  (e) => {
-    if (e.target instanceof HTMLLinkElement) scheduleSync(scopeOf(e.target));
-    else if (e.target instanceof HTMLImageElement && mode === 'transform') {
-      images.enqueue(e.target);
-      contrast.pictureArrived(e.target);
-    }
-  },
-  true,
-);
+function onAssetLoad(e: Event): void {
+  if (e.target instanceof HTMLLinkElement) scheduleSync(scopeOf(e.target));
+  else if (e.target instanceof HTMLImageElement && mode === 'transform') {
+    images.enqueue(e.target);
+    contrast.pictureArrived(e.target);
+  }
+}
+document.addEventListener('load', onAssetLoad, true);
 document.addEventListener(
   'loadeddata',
   (e) => {
@@ -1207,7 +1246,10 @@ async function init(): Promise<void> {
   // touching anything Dusk watches (a framework re-rendering with its
   // stored light theme): a quick look at the screen catches that.
   const recheck = () => {
-    if (mode === 'transform') contrast.revisitPictures();
+    if (mode === 'transform') {
+      contrast.revisitPictures();
+      if (!registry.fetching) lookForNative();
+    }
     if (unsettled) evaluate();
     else if (mode === 'native') {
       // Looked a moment ago (a remembered theme confirmed while loading): only patch late bars.
@@ -1217,7 +1259,21 @@ async function init(): Promise<void> {
   };
   const onLoad = () => {
     recheck();
+    // Late layout (fonts, images, a header sliding in) moves text off or onto pictures.
+    let settle: ReturnType<typeof setTimeout> | undefined;
+    try {
+      new PerformanceObserver(() => {
+        clearTimeout(settle);
+        settle = setTimeout(() => mode === 'transform' && contrast.recheckMoved(), 300);
+      }).observe({ type: 'layout-shift', buffered: false });
+    } catch {
+      /* not supported */
+    }
+    setTimeout(() => mode === 'transform' && contrast.recheckMoved(), 1000);
     setTimeout(recheck, 4000);
+    setTimeout(() => mode === 'transform' && idle(() => contrast.picturesArrived(document.images)), 4000);
+    // Embedded forms and widgets fetch their content after loading.
+    if (!isTop) for (const t of [1000, 2200, 8000]) setTimeout(() => unsettled && evaluate(), t);
     // Remember the dark stylesheets for the next visit, when the page is quiet.
     if (mirrorStore) setTimeout(() => idle(() => mode !== 'off' && void mirrorStore.save().catch(() => {})), 5000);
   };

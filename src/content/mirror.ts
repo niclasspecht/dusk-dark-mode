@@ -1,3 +1,5 @@
+import type { Oklch } from '../color/convert.ts';
+import { parseColor } from '../color/parse.ts';
 import type { Role } from '../color/transform.ts';
 import { mirrorCustomProperty, rewriteValue, type RewriteContext } from '../color/value.ts';
 
@@ -102,6 +104,8 @@ export function isElevation(shadow: string): boolean {
   });
 }
 
+const clipsToText = (style: CSSStyleDeclaration) => style.getPropertyValue('background-clip') === 'text';
+
 /**
  * Role for the background of a declaration block. Cards, menus and sticky
  * bars with a drop shadow become raised surfaces. Fixed layers are often
@@ -110,6 +114,8 @@ export function isElevation(shadow: string): boolean {
  * dimming layers (scrim).
  */
 export function backgroundRole(style: CSSStyleDeclaration, backdrop = false): Role {
+  // Gradient text: the background only shows through the letters.
+  if (clipsToText(style)) return 'text';
   if (isElevation(style.getPropertyValue('box-shadow'))) return 'raised';
   const fixed = style.getPropertyValue('position') === 'fixed';
   const opacity = style.getPropertyValue('opacity');
@@ -125,11 +131,39 @@ export function backgroundRole(style: CSSStyleDeclaration, backdrop = false): Ro
  */
 export const ORIGINAL_COLOR = '--dk-oc';
 
-export function originalColorValue(value: string): string {
+/**
+ * What a masked element's fill would be as a surface. Masks mostly draw icons
+ * (filled like text), but some cut large pale shapes into a section's
+ * background: those take this color instead (see icons.ts).
+ */
+export const MASK_SHADE = '--dk-mk';
+
+export function originalColorValue(value: string, ctx: RewriteContext): string {
   if (/^currentcolor$/i.test(value.trim())) return 'inherit';
+  // The page was light: light-dark() stood for its first value.
+  const light = /^\s*light-dark\(\s*((?:[^(),]|\([^()]*\))+),/i.exec(value);
+  if (light) value = light[1].trim();
   // Custom properties are rewritten by Dusk too: var() would resolve to the
-  // dark theme's value. Unknown: read with Dusk off when it matters.
-  return value.includes('var(') ? 'unknown' : value;
+  // dark theme's value. Its background copy still tells light from dark.
+  return value.includes('var(') ? `${VIA_BACKGROUND} ${rewriteValue(value, 'bg', ctx)}` : value;
+}
+
+/** Marks an original color known only through its value as a dark theme background. */
+const VIA_BACKGROUND = 'bg';
+
+/**
+ * Read ORIGINAL_COLOR back. `exact` is false when only light or dark is
+ * certain: as a background, light colors became the page's base or lighter,
+ * dark ones ended up below it (see bgLightness).
+ */
+export function readOriginalColor(value: string, base: number): { color: Oklch | null; exact: boolean } {
+  value = value.trim();
+  // Nothing set anywhere up the tree: the browser default, black.
+  if (!value) return { color: { l: 0, c: 0, h: 0, a: 1 }, exact: true };
+  if (!value.startsWith(`${VIA_BACKGROUND} `)) return { color: parseColor(value), exact: true };
+  const c = parseColor(value.slice(VIA_BACKGROUND.length + 1));
+  if (!c || c.c >= 0.08) return { color: c, exact: false };
+  return { color: { l: c.l >= base - 0.005 ? 0.95 : 0.2, c: 0, h: 0, a: c.a }, exact: false };
 }
 
 export interface DeclResult {
@@ -145,7 +179,12 @@ export function mirrorDeclarations(style: CSSStyleDeclaration, ctx: RewriteConte
   let lightDark = 0;
   let pendingShorthands: Set<string> | null = null;
   // Mask icons are painted with their background color: treat it like text.
-  const mask = style.getPropertyValue('mask-image') || style.getPropertyValue('-webkit-mask-image');
+  // (A shorthand containing var() leaves its longhands empty.)
+  const mask =
+    style.getPropertyValue('mask-image') ||
+    style.getPropertyValue('-webkit-mask-image') ||
+    style.getPropertyValue('mask') ||
+    style.getPropertyValue('-webkit-mask');
   // Only a real image counts; resets like `mask-image: unset` don't draw anything.
   const masked = /url\(|gradient\(|var\(/.test(mask);
   let icon: DeclResult['icon'] = masked ? 1 : 0;
@@ -186,7 +225,8 @@ export function mirrorDeclarations(style: CSSStyleDeclaration, ctx: RewriteConte
     if (value.includes('light-dark(')) lightDark++;
     const imp = style.getPropertyPriority(prop) ? '!important' : '';
     text += `${prop}:${rewriteValue(value, role, ctx)}${imp};`;
-    if (prop === 'color') text += `${ORIGINAL_COLOR}:${originalColorValue(value)}${imp};`;
+    if (masked && prop === 'background-color') text += `${MASK_SHADE}:${rewriteValue(value, 'bg', ctx)}${imp};`;
+    if (prop === 'color') text += `${ORIGINAL_COLOR}:${originalColorValue(value, ctx)}${imp};`;
   }
   if (pendingShorthands) {
     const done = new Set<string>();
@@ -199,8 +239,15 @@ export function mirrorDeclarations(style: CSSStyleDeclaration, ctx: RewriteConte
         const imp = style.getPropertyPriority(shorthand) ? '!important' : '';
         const r = masked ? 'text' : role === 'bg' ? bgRole : role;
         text += `${shorthand}:${rewriteValue(value, r, ctx)}${imp};`;
+        if (masked && shorthand === 'background') text += `${MASK_SHADE}:${rewriteValue(value, 'bg', ctx)}${imp};`;
       }
     }
+  }
+  if (clipsToText(style)) {
+    // Rewritten background shorthands (this rule's or another's) reset the clip.
+    text += 'background-clip:text;';
+    // Tailwind sets the gradient in other classes, through these variables.
+    for (const v of ['stops', 'from', 'via', 'to', 'via-stops']) text += `--dk-b-tw-gradient-${v}:var(--dk-t-tw-gradient-${v});`;
   }
   return { text, lightDark, icon };
 }
@@ -228,7 +275,9 @@ export interface SheetMirror {
 
 const CLASS_THEME =
   /\.(dark|dark-mode|dark-theme|theme-dark|night-mode|[\w-]*(?:theme|mode|scheme|color)[\w-]*[-_](?:dark|night))(?![\w\\-])/;
-const ATTR_THEME = /\[((?:data-)?[\w-]*(?:theme|mode|scheme)[\w-]*)\s*=\s*["']?(dark|slate|night)["']?\s*\]/;
+/** YouTube and others: a bare attribute on the root element, `html[dark]`. */
+const BARE_THEME = /(?:^|[\s,(])(?:html|:root)?\[(dark)\]/;
+const ATTR_THEME = /\[((?:data-)?[\w-]*(?:theme|mode|scheme|appearance)[\w-]*)\s*=\s*["']?(dark|slate|night)["']?\s*\]/;
 
 /** Which root class/attribute switch a selector depends on, if any. */
 export function classThemeKey(selector: string): string | null {
@@ -236,7 +285,7 @@ export function classThemeKey(selector: string): string | null {
   const attr = ATTR_THEME.exec(selector);
   if (attr) return `attr:${attr[1]}=${attr[2]}`;
   const cls = CLASS_THEME.exec(selector);
-  if (!cls) return null;
+  if (!cls) return BARE_THEME.test(selector) ? 'attr:dark=' : null;
   // `body.dark-mode …`: the class lives on <body>, not on <html>.
   return /\bbody(?:\.[\w-]+)*$/.test(selector.slice(0, cls.index)) ? `class:${cls[1]}@body` : `class:${cls[1]}`;
 }

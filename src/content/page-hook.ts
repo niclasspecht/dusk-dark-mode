@@ -73,7 +73,7 @@ import { CSS_CHANGE_EVENT, SHADOW_EVENT, SHADOW_FLUSH_EVENT } from '../shared/ev
     });
   }
 
-  // Report open shadow roots. Hosts that aren't connected yet (components
+  // Report shadow roots (closed ones too: the extension may look inside). Hosts that aren't connected yet (components
   // attach in their constructor, before they're inserted) are remembered and
   // reported when the content script says nodes were inserted, so it never
   // has to search inserted subtrees for them.
@@ -82,13 +82,11 @@ import { CSS_CHANGE_EVENT, SHADOW_EVENT, SHADOW_FLUSH_EVENT } from '../shared/ev
   const attachShadow = Element.prototype.attachShadow;
   Element.prototype.attachShadow = function (this: Element, init: ShadowRootInit) {
     const root = attachShadow.call(this, init);
-    if (init.mode === 'open') {
-      const host = this;
-      if (host.isConnected) queueMicrotask(() => report(host));
-      else {
-        detached.push(new WeakRef(host));
-        if (detached.length > 4000) detached = detached.slice(-2000);
-      }
+    const host = this;
+    if (host.isConnected) queueMicrotask(() => report(host));
+    else {
+      detached.push(new WeakRef(host));
+      if (detached.length > 4000) detached = detached.slice(-2000);
     }
     return root;
   };

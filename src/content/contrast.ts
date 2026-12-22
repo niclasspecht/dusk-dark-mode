@@ -2,10 +2,12 @@ declare const __DEBUG__: boolean;
 import { formatColor, oklchToLinearSrgb, type Oklch } from '../color/convert.ts';
 import { parseColor } from '../color/parse.ts';
 import type { Palette } from '../color/transform.ts';
-import { ORIGINAL_COLOR } from './mirror.ts';
+import { coverAt, isPaper } from '../color/pixels.ts';
+import { drawnRect, fillsBox, gradientColor, isSmallIcon, splitLayers, type ImageLayer } from './backdrop.ts';
+import { IMAGE_ATTR, type Cover } from './images.ts';
+import { ORIGINAL_COLOR, readOriginalColor } from './mirror.ts';
 
 /** Text color when a page sets none: black. */
-const DEFAULT_TEXT: Oklch = { l: 0, c: 0, h: 0, a: 1 };
 
 /**
  * Last line of defense for readability. Stylesheet mirroring maps every
@@ -30,6 +32,10 @@ export const PATCH_ATTR = 'data-dusk-patch';
 /** Debug counters (read by the debug build only). */
 export const contrastStats = { contrastMs: 0, checks: 0, far: 0, nearCalls: 0, zero: 0 };
 export const BUTTON_ATTR = 'data-dusk-btn';
+/** A color of the element's own, for data-dusk-ink=own. */
+const INK_VAR = '--dk-ic';
+/** On marked icons whose fill has to follow the mark. */
+const FILL_ATTR = 'data-dusk-fill';
 /** Inline custom property with the lifted color of a dark colored button. */
 const LIFT_VAR = '--dk-btn';
 /** Dark colored buttons (navy, bordeaux) are lifted to this lightness, keeping their hue. */
@@ -84,13 +90,18 @@ export function contrastCss(p: Palette): string {
     `[${INK_ATTR}=light]:not(#_):not(#_){color:${formatColor(k.light)}!important}` +
     `[${INK_ATTR}=dark]:not(#_):not(#_){color:${formatColor(k.dark)}!important}` +
     `[${INK_ATTR}=orig]:not(#_):not(#_){color:var(${ORIGINAL_COLOR},#000)!important}` +
+    `[${INK_ATTR}=own]:not(#_):not(#_){color:var(${INK_VAR})!important}` +
+    // Icons with a fill of their own (same color as the text, but not inherited from it).
+    `svg[${INK_ATTR}][${FILL_ATTR}]:not(#_):not(#_){fill:currentColor!important}` +
     `[${BUTTON_ATTR}=""]:not(#_):not(#_){background-color:${formatColor(k.button)}!important;border-color:${formatColor(k.buttonBorder)}!important;color:${formatColor(k.dark)}!important}` +
     `[${BUTTON_ATTR}=lift]:not(#_):not(#_){background-color:var(${LIFT_VAR})!important;border-color:var(${LIFT_VAR})!important}`
   );
 }
 
 function unmark(el: Element): void {
+  if (el.getAttribute(INK_ATTR) === 'own') (el as HTMLElement).style?.removeProperty(INK_VAR);
   el.removeAttribute(INK_ATTR);
+  el.removeAttribute(FILL_ATTR);
   if (el.getAttribute(BUTTON_ATTR) === 'lift') (el as HTMLElement).style?.removeProperty(LIFT_VAR);
   el.removeAttribute(BUTTON_ATTR);
 }
@@ -101,7 +112,29 @@ interface Surface {
   color: Oklch;
   /** The page background (or something indistinguishable from it): nothing to check. */
   plain: boolean;
+  /** An image painted on this element, over `color`. */
+  layer?: ImageLayer;
+  /** Painted with something no single color describes (a wide gradient): leave the text alone. */
+  unknown?: boolean;
 }
+
+/** A picture under a piece of text: an <img>, <video> or <canvas>, or an element's background image. */
+interface Picture {
+  el: Element;
+  layer?: ImageLayer;
+  opaque: boolean;
+}
+
+interface OnPicture {
+  el: Element;
+  /** Topmost first. */
+  pics: Picture[];
+  surface: Surface;
+}
+
+/** From this opacity on, a picture decides what text on it looks like; below LOOKS_THROUGH it hardly shows. */
+const COVERS = 0.85;
+const LOOKS_THROUGH = 0.35;
 
 const SKIP_TAGS = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE', 'TEXTAREA', 'OPTION', 'TITLE', 'title', 'desc', 'style']);
 const OPAQUE = 0.9;
@@ -109,6 +142,35 @@ const SLICE_MS = 8;
 /** Picture formats without transparency: whatever lies behind them doesn't show. */
 const OPAQUE_PICTURE = /\.(jpe?g|avif)(\?|#|$)|^data:image\/(jpeg|avif)/i;
 const BUTTON_TAGS = new Set(['BUTTON', 'A', 'INPUT', 'SUMMARY', 'LABEL']);
+
+/** The element a text takes its color from: its slot, its parent, or the host when it sits right in a shadow root. */
+function textParent(t: Text): Element | null {
+  return t.assignedSlot ?? t.parentElement ?? ((t.parentNode as ShadowRoot | null)?.host || null);
+}
+
+/** Texts that take their color from this element directly. */
+function textsOf(el: Element): Text[] {
+  const own = el instanceof HTMLSlotElement ? el.assignedNodes() : [];
+  const nodes = own.length ? own : [...el.childNodes, ...(el.shadowRoot?.childNodes ?? [])];
+  return nodes.filter((n): n is Text => n.nodeType === 3 && textParent(n as Text) === el);
+}
+
+/** Where an element's text is. Slots and display:contents have no box of their own: ask the text. */
+function textBox(el: Element): DOMRect {
+  const r = el.getBoundingClientRect();
+  if (r.width || r.height) return r;
+  const range = document.createRange();
+  for (const t of textsOf(el)) {
+    if (!t.nodeValue?.trim()) continue;
+    range.selectNodeContents(t);
+    const box = range.getBoundingClientRect();
+    if (box.width) return box;
+  }
+  return r;
+}
+
+/** Visible at all (carousels keep their other slides at opacity 0). */
+const shows = (el: Element) => el.checkVisibility({ opacityProperty: true, visibilityProperty: true });
 
 /** Parent in the rendered (flat) tree: slots and shadow hosts included. */
 function flatParent(el: Element): Element | null {
@@ -128,8 +190,6 @@ export class ContrastFixer {
   private done = new WeakSet<Text>();
   /** Large pictures on the page, measured once per slice (see overImage). */
   private imageRects: { el: Element; r: DOMRect; opaque: boolean }[] | null = null;
-  /** Set by overImage: the picture found is fully opaque (a video, a JPEG). */
-  private opaquePicture = false;
   /**
    * Marks are written after each slice, not between reads: every write
    * would make the next style read recalculate the page's styles.
@@ -142,17 +202,17 @@ export class ContrastFixer {
     this.writes = [];
     for (const f of w) f();
   }
-  /** Text over images, waiting for its original color (see readOriginal). */
-  private overImages: Element[] = [];
-  /** Text in overImages lying on a fully opaque picture. */
-  private onOpaque = new WeakSet<Element>();
-  /** Text found on pictures, looked at again when new styles arrive (see revisit). */
-  private onPictures = new Set<Element>();
+  /** Text over pictures, handled together at the end of a scan (see settlePictures). */
+  private overImages: OnPicture[] = [];
   /**
-   * Reads the page's own text colors with Dusk's styles off (one batch, in
-   * a single task). Set by the content script.
+   * Text found on pictures, with the picture and the offset between them:
+   * looked at again when new styles arrive or the two move apart.
    */
-  readOriginal: ((els: Element[]) => (string | null)[]) | null = null;
+  private onPictures = new Map<Element, { pic: Element; dx: number; dy: number }>();
+  /** How light and see-through a picture is. Set by the content script. */
+  cover: ((src: string, img?: HTMLImageElement) => Promise<Cover | null>) | null = null;
+  /** Pictures already measured, so a second look needs no waiting. */
+  private covers = new Map<string, Cover | null>();
 
   constructor(getPalette: () => Palette) {
     this.getPalette = getPalette;
@@ -160,6 +220,7 @@ export class ContrastFixer {
 
   scan(node: Node): void {
     if (!this.active) return;
+    this.darkSince ||= performance.now();
     this.pending.add(node);
     if (this.scheduled) return;
     this.scheduled = true;
@@ -193,13 +254,24 @@ export class ContrastFixer {
         }
       }
       this.flush();
-      // Reading original colors costs a style recalc with Dusk off and on
-      // again: do it once at the end of a scan, not per slice.
-      if (this.overImages.length && (!this.pending.size || this.overImages.length >= 200)) this.fixOverImages();
+      if (this.overImages.length && (!this.pending.size || this.overImages.length >= 200)) {
+        const list = this.overImages;
+        this.overImages = [];
+        void this.settlePictures(list);
+      }
       if (this.pending.size && this.active) idle(run);
-      else this.scheduled = false;
+      else {
+        this.scheduled = false;
+        this.recheckAfterFades();
+      }
     };
     idle(run);
+  }
+
+  /** Text was put into an existing element. (Its later changes, a ticking clock, need no new look.) */
+  textAdded(text: Text): void {
+    const el = textParent(text);
+    if (el && text.parentNode && !this.checked.has(el) && text.nodeValue?.trim()) this.scan(text.parentNode);
   }
 
   /**
@@ -210,14 +282,15 @@ export class ContrastFixer {
     if (!this.active) return;
     if (host instanceof Text) {
       this.done.delete(host);
-      if (host.parentElement) this.checked.delete(host.parentElement);
+      const el = textParent(host);
+      if (el) this.checked.delete(el);
       if (host.parentNode) this.scan(host.parentNode);
       return;
     }
     const walker = document.createTreeWalker(host, NodeFilter.SHOW_TEXT);
     for (let t = walker.nextNode(); t; t = walker.nextNode()) {
       this.done.delete(t as Text);
-      const el = (t as Text).assignedSlot ?? t.parentElement;
+      const el = textParent(t as Text);
       if (el) this.checked.delete(el);
     }
     this.scan(host);
@@ -239,7 +312,7 @@ export class ContrastFixer {
     // Marked text, and text on pictures: its color may have been checked
     // before the stylesheet that recolors it was there.
     const again = [...root.querySelectorAll(`[${INK_ATTR}]`)];
-    for (const el of this.onPictures) {
+    for (const el of this.onPictures.keys()) {
       if (!el.isConnected) this.onPictures.delete(el);
       else if (el.getRootNode() === root && !el.hasAttribute(INK_ATTR)) again.push(el);
     }
@@ -253,38 +326,155 @@ export class ContrastFixer {
   revisitPictures(): void {
     if (!this.active || !this.buttons) return;
     const again: Element[] = [];
-    for (const el of this.onPictures) {
+    for (const el of this.onPictures.keys()) {
       if (!el.isConnected) this.onPictures.delete(el);
       else again.push(el);
     }
     this.lookAgain(again);
   }
 
+  /**
+   * Text that no longer lies where it did on its picture: a see-through
+   * header scrolling off the hero image, a layout that settled late.
+   */
+  recheckMoved(): void {
+    if (!this.active || !this.onPictures.size) return;
+    const moved: Element[] = [];
+    for (const [el, was] of this.onPictures) {
+      if (!el.isConnected) {
+        this.onPictures.delete(el);
+        continue;
+      }
+      const a = textBox(el);
+      const b = was.pic.getBoundingClientRect();
+      if (Math.abs(a.left - b.left - was.dx) > 8 || Math.abs(a.top - b.top - was.dy) > 8) moved.push(el);
+    }
+    this.lookAgain(moved);
+  }
+
   private lookAgain(els: Element[]): void {
     for (const el of els) {
       this.checked.delete(el);
-      for (let n = el.firstChild; n; n = n.nextSibling) if (n.nodeType === 3) this.done.delete(n as Text);
-      this.scan(el);
+      // Slotted text, and text right in a shadow root, isn't among the element's children.
+      const texts = textsOf(el);
+      for (const t of texts) this.done.delete(t);
+      this.scan(texts[0]?.parentNode ?? el);
     }
   }
 
   /**
-   * A large picture (a hero video, a banner) got its size or first frame
-   * only after the text on it was looked at: look at that text again.
+   * A picture got its size or first frame only after the text on it was
+   * looked at: look at that text again. Collected for a moment, since
+   * pictures load in bunches.
    */
   pictureArrived(pic: Element): void {
     if (!this.active || !this.buttons) return;
-    const r = pic.getBoundingClientRect();
-    if (r.width * r.height < innerWidth * innerHeight * 0.1) return;
-    this.imageRects = null;
-    // Text laid over a picture is its sibling a few levels up, not its child.
-    let box: Element = pic;
-    for (let i = 0; i < 4 && box.parentElement && box.parentElement !== document.body; i++) box = box.parentElement;
-    this.rescan(box);
+    this.arrived.add(pic);
+    if (this.arrived.size > 1) return;
+    setTimeout(() => {
+      const pics = [...this.arrived];
+      this.arrived.clear();
+      if (this.active) this.lookAgain(this.textOver(pics));
+      // While the page loads, pictures keep coming: look less often.
+    }, document.readyState === 'complete' ? 200 : 800);
   }
+  private arrived = new Set<Element>();
+
+  /** Once after loading: text over pictures whose arrival went unnoticed. */
+  picturesArrived(pics: Iterable<Element>): void {
+    if (this.active && this.buttons) this.lookAgain(this.textOver([...pics].slice(0, 150)).filter((el) => !this.onPictures.has(el)));
+  }
+
+  /** Text already checked whose center lies on one of these pictures. */
+  private textOver(pics: Element[]): Element[] {
+    const out = new Set<Element>();
+    this.imageRects = null;
+    let bars: Element[] | null = null;
+    // Neighbouring pictures share their boxes: measure each text once.
+    const centers = new Map<Element, { x: number; y: number }>();
+    for (const pic of pics) {
+      const r = pic.getBoundingClientRect();
+      if (r.width * r.height < 4000 || r.bottom < -innerHeight || r.top > innerHeight * 3) continue;
+      const large = r.width * r.height >= innerWidth * innerHeight * 0.25;
+      // Text laid over a picture is its sibling a few levels up, not its child:
+      // look in the nearest box around it that holds text, and one further up.
+      const boxes: Element[] = [];
+      // Boxes hardly larger than the picture (a card and its background) don't count.
+      for (let i = 0, further = 0, box = pic.parentElement; box && box !== document.body && i < 20 && further < 2; i++, box = box.parentElement) {
+        if (!box.textContent?.trim()) continue;
+        const b = box.getBoundingClientRect();
+        if (b.width * b.height > r.width * r.height * 1.3) further++;
+        boxes[0] = box; // holds the ones before it
+      }
+      // A see-through page header lies over the hero without being near it in the document.
+      if (large) boxes.push(...(bars ??= [...document.querySelectorAll('header,nav,[role="banner"]')]));
+      for (const box of boxes) {
+        const walker = document.createTreeWalker(box, NodeFilter.SHOW_TEXT);
+        for (let t = walker.nextNode(), n = 0; t && n < (large ? 400 : 60); t = walker.nextNode()) {
+          const el = t.parentElement;
+          if (!el || out.has(el) || !t.nodeValue?.trim() || !this.checked.has(el)) continue;
+          n++;
+          let at = centers.get(el);
+          if (!at) {
+            const q = textBox(el);
+            centers.set(el, (at = { x: q.left + q.width / 2, y: q.top + q.height / 2 }));
+          }
+          if (at.x >= r.left && at.x <= r.right && at.y >= r.top && at.y <= r.bottom) out.add(el);
+        }
+      }
+    }
+    return [...out];
+  }
+
+  /**
+   * Turning a page dark plays its own color transitions (a header fading from
+   * white to dark): marks made meanwhile were judged on colors in between.
+   */
+  private recheckAfterFades(): void {
+    // Later on, nothing fades because of Dusk (and asking is not free).
+    if (this.fading || !this.marked.size || performance.now() - this.darkSince > 2500) return this.marked.clear();
+    const fades = document
+      .getAnimations()
+      .filter((a) => a instanceof CSSTransition && /color|background|^fill$/.test(a.transitionProperty) && a.playState === 'running');
+    const els = [...this.marked];
+    this.marked.clear();
+    if (!fades.length) return;
+    this.fading = true;
+    const done = Promise.allSettled(fades.slice(0, 200).map((a) => a.finished));
+    void Promise.race([done, new Promise((r) => setTimeout(r, 1500))]).then(() => {
+      this.fading = false;
+      if (!this.active) return;
+      for (const el of els) {
+        if (!el.isConnected) continue;
+        if (el.hasAttribute(BUTTON_ATTR)) {
+          // Its own fill is hidden under the mark: take it off to see it,
+          // without playing the fade back.
+          const { style } = el as HTMLElement;
+          const mark = el.getAttribute(BUTTON_ATTR)!;
+          const before = style.getPropertyValue('transition');
+          const prio = style.getPropertyPriority('transition');
+          style.setProperty('transition', 'none', 'important');
+          el.removeAttribute(BUTTON_ATTR);
+          const c = parseColor(getComputedStyle(el).backgroundColor);
+          const still = !!c && (mark === 'lift' ? this.isDarkColored(c) : this.isDarkButton(c, this.getPalette()));
+          if (still) el.setAttribute(BUTTON_ATTR, mark);
+          else style.removeProperty(LIFT_VAR);
+          void getComputedStyle(el).backgroundColor;
+          if (before) style.setProperty('transition', before, prio);
+          else style.removeProperty('transition');
+          if (!still) this.rescan(el);
+        } else this.lookAgain([el]);
+      }
+    });
+  }
+  private fading = false;
+  private darkSince = 0;
+  /** Elements marked in this scan. */
+  private marked = new Set<Element>();
 
   /** Colors changed (theme, sliders): look at everything again. */
   reset(roots: Iterable<Document | ShadowRoot>): void {
+    this.darkSince = 0;
     this.surfaces = new WeakMap();
     this.done = new WeakSet();
     this.checked = new WeakSet();
@@ -292,6 +482,7 @@ export class ContrastFixer {
     this.farSet = new WeakSet();
     this.writes = [];
     this.onPictures.clear();
+    this.overImages = [];
     for (const root of roots) {
       root.querySelectorAll(`[${INK_ATTR}],[${BUTTON_ATTR}]`).forEach(unmark);
       this.scan(root);
@@ -299,6 +490,7 @@ export class ContrastFixer {
   }
 
   clear(roots: Iterable<Document | ShadowRoot>): void {
+    this.darkSince = 0;
     this.active = false;
     this.pending.clear();
     this.surfaces = new WeakMap();
@@ -308,6 +500,7 @@ export class ContrastFixer {
     this.farSet = new WeakSet();
     this.writes = [];
     this.onPictures.clear();
+    this.overImages = [];
     for (const root of roots) {
       root.querySelectorAll(`[${INK_ATTR}],[${BUTTON_ATTR}]`).forEach(unmark);
     }
@@ -342,7 +535,7 @@ export class ContrastFixer {
     let count = 0;
     for (let t = walker.nextNode(); t; t = walker.nextNode()) {
       // Slotted text inherits from (and is painted inside) its slot.
-      const el = (t as Text).assignedSlot ?? t.parentElement;
+      const el = textParent(t as Text);
       if (!el || this.done.has(t as Text)) continue;
       this.done.add(t as Text);
       if (this.checked.has(el) || !t.nodeValue || !t.nodeValue.trim()) continue;
@@ -402,6 +595,7 @@ export class ContrastFixer {
       this.scrollTimer = setTimeout(() => {
         this.scrollTimer = undefined;
         this.bringNear();
+        this.recheckMoved();
       }, 150);
     };
     addEventListener('scroll', onScroll, { capture: true, passive: true });
@@ -441,7 +635,18 @@ export class ContrastFixer {
     if (cs.fill !== cs.color && cs.stroke !== cs.color) return;
     const r = svg.getBoundingClientRect();
     if (!r.width || r.width > 64 || r.height > 64) return;
+    if (cs.fill === cs.color) this.filled.add(svg);
     this.check(svg, parent);
+  }
+
+  /** Icons whose fill is their text color. */
+  private filled = new WeakSet<Element>();
+
+  private setInk(el: Element, ink: string): void {
+    this.writes.push(() => {
+      el.setAttribute(INK_ATTR, ink);
+      if (this.filled.has(el)) el.setAttribute(FILL_ATTR, '');
+    });
   }
 
   private check(el: Element, from: Element = el): void {
@@ -455,18 +660,22 @@ export class ContrastFixer {
       if (!fg || fg.a === 0 || fg.l >= 0.6) return;
     }
     const surface = this.surfaceOf(from);
+    if (!surface || surface.unknown) return;
     // On a picture (background image, or an <img> under the text) the page
     // chose its text color for that picture: restore light vs dark from the original.
-    if (!surface || (surface.plain && this.overImage(el, surface.el))) {
+    // A filled button or label on a photo brings its own surface: its text isn't on the photo.
+    const pics = surface.el === from ? [] : this.picturesUnder(el, surface.el);
+    if (surface.layer) pics.push({ el: surface.el, layer: surface.layer, opaque: false });
+    if (pics.length) {
       // Under the site's own dark theme, text on pictures is the site's design.
-      if (this.buttons) {
-        this.overImages.push(el);
-        if (this.onPictures.size < 1000) this.onPictures.add(el);
-        if (surface && this.opaquePicture) this.onOpaque.add(el);
-        this.opaquePicture = false;
-      }
+      if (this.buttons) this.overImages.push({ el, pics, surface });
       return;
     }
+    this.checkOn(el, surface, early);
+  }
+
+  /** Text on a surface of a known color. */
+  private checkOn(el: Element, surface: Surface, early?: CSSStyleDeclaration): void {
     // On Dusk's own background, Dusk's text colors apply and are fine. Under a
     // site's own dark theme they don't: widgets the theme forgot (consent
     // dialogs) keep dark text on the now dark surfaces.
@@ -489,20 +698,28 @@ export class ContrastFixer {
     // the formula but still reads poorly on a dark screen.
     // On saturated surfaces anything but (near) white text reads worse than
     // the numbers say, so those need more.
-    const whiteOnVivid = vividSurface && text.c < 0.05 && text.l > 0.85;
+    let whiteOnVivid = vividSurface && text.c < 0.05 && text.l > 0.85;
+    if (whiteOnVivid && ratio < 4.5 && this.buttons) {
+      // Unless it was dark, and only Dusk made it light (black on Hacker News' orange).
+      const { color: orig } = readOriginalColor(cs.getPropertyValue(ORIGINAL_COLOR), this.getPalette().base);
+      if (orig && orig.l < 0.5) whiteOnVivid = false;
+    }
     const needed = whiteOnVivid ? 2.3 : vividSurface ? (large ? 4.5 : 7) : large ? 3.5 : 5.5;
     if (ratio >= needed) return;
     const k = inks(this.getPalette());
     const ink = contrast(k.light, surface.color) >= contrast(k.dark, surface.color) ? 'light' : 'dark';
-    if (el.getAttribute(INK_ATTR) !== ink) this.writes.push(() => el.setAttribute(INK_ATTR, ink));
+    if (el.getAttribute(INK_ATTR) !== ink) {
+      this.setInk(el, ink);
+      this.marked.add(el);
+    }
     if (__DEBUG__) {
       const why = `${Math.round(performance.now())} ${surface.el.tagName}.${surface.el.className} ${formatColor(surface.color)} fg=${cs.color} r=${ratio.toFixed(2)}`;
       this.writes.push(() => el.setAttribute('data-dusk-inkwhy', why));
     }
   }
 
-  /** Is an image painted under this element's text (between it and its surface)? */
-  private overImage(el: Element, surfaceEl: Element): boolean {
+  /** Pictures painted under this element's text, between it and its surface, topmost first. */
+  private picturesUnder(el: Element, surfaceEl: Element): Picture[] {
     // All large pictures are measured once per slice (instead of searching
     // every ancestor's subtree); only text whose center lies on one of them
     // looks further.
@@ -515,26 +732,24 @@ export class ContrastFixer {
           this.imageRects.push({ el: pics[i], r, opaque: pics[i] instanceof HTMLVideoElement || OPAQUE_PICTURE.test((pics[i] as HTMLImageElement).currentSrc) });
       }
     }
-    if (!this.imageRects.length) return false;
-    const rect = el.getBoundingClientRect();
+    if (!this.imageRects.length) return [];
+    const rect = textBox(el);
     const x = rect.left + rect.width / 2;
     const y = rect.top + rect.height / 2;
     const under = this.imageRects.filter(({ r }) => x >= r.left && x <= r.right && y >= r.top && y <= r.bottom);
-    if (!under.length) return false;
+    if (!under.length) return [];
     let cur = flatParent(el);
     // Up to and including the surface: a hero video often sits right inside the tile behind the text.
-    for (let depth = 0; cur && depth < 8; depth++, cur = cur === surfaceEl ? null : flatParent(cur)) {
+    for (let depth = 0; cur && depth < 40; depth++, cur = cur === surfaceEl ? null : flatParent(cur)) {
       const c = cur;
-      const hit = under.find(({ el: img }) => c.contains(img));
-      if (hit) {
-        this.opaquePicture = hit.opaque;
-        return true;
-      }
+      const hits = under.filter(({ el: img }) => c.contains(img) && shows(img));
+      // Later in the document usually means painted on top.
+      if (hits.length) return hits.reverse().slice(0, 4).map(({ el, opaque }) => ({ el, opaque }));
       // A mostly opaque veil (frosted caption bars on teaser photos) hides
       // whatever picture lies further back: the text sits on the veil.
-      if (this.isVeil(cur)) return false;
+      if (this.isVeil(cur)) return [];
     }
-    return false;
+    return [];
   }
 
   private veils = new WeakMap<Element, boolean>();
@@ -548,55 +763,162 @@ export class ContrastFixer {
     return v;
   }
 
-  private fixOverImages(): void {
-    const els = this.overImages;
-    this.overImages = [];
-    // The original color comes along in a custom property (ORIGINAL_COLOR):
-    // one ordinary style read, no switching Dusk off. Read everything first,
-    // then write: interleaving would force a style recalc per element.
-    const now: (Oklch | null)[] = [];
-    const orig: (Oklch | null)[] = [];
-    const unknown: number[] = [];
-    els.forEach((el, i) => {
-      if (!el.isConnected) {
-        now.push(null);
-        orig.push(null);
-        return;
+  /** Pictures whose lightness has to be known before text on them can be judged. */
+  private unmeasured({ pics }: OnPicture): Promise<void>[] {
+    const out: Promise<void>[] = [];
+    for (const pic of pics) {
+      const src = pic.layer?.url ?? (pic.el as HTMLImageElement).currentSrc;
+      if (pic.opaque || !src || !this.cover || this.covers.has(src)) continue;
+      out.push(
+        this.cover(src, pic.el instanceof HTMLImageElement ? pic.el : undefined).then((c) => {
+          this.covers.set(src, c);
+        }),
+      );
+    }
+    return out;
+  }
+
+  private async settlePictures(list: OnPicture[]): Promise<void> {
+    const waiting: OnPicture[] = [];
+    const now: OnPicture[] = [];
+    const jobs: Promise<void>[] = [];
+    for (const item of list) {
+      const open = this.unmeasured(item);
+      jobs.push(...open);
+      (open.length ? waiting : now).push(item);
+    }
+    this.judgePictures(now);
+    if (!waiting.length) return;
+    // Don't let one slow picture hold up the rest of the page for long.
+    await Promise.race([Promise.all(jobs), new Promise((r) => setTimeout(r, 1500))]);
+    if (this.active) this.judgePictures(waiting);
+  }
+
+  /** The picture that decides how this text looks, at the text's own spot; null if they are all see-through there. */
+  private pictureAt(item: OnPicture, rect: DOMRect): { pic: Picture; l: number | null; a: number } | null {
+    const x = rect.left + rect.width / 2;
+    const y = rect.top + rect.height / 2;
+    for (const pic of item.pics) {
+      if (pic.opaque) return { pic, l: null, a: 1 };
+      const cover = this.covers.get(pic.layer?.url ?? (pic.el as HTMLImageElement).currentSrc);
+      const box = pic.el.getBoundingClientRect();
+      if (!box.width || !box.height) continue;
+      if (!cover) return { pic, l: null, a: 1 }; // couldn't be read: treat as a picture
+      let u = (x - box.left) / box.width;
+      let v = (y - box.top) / box.height;
+      if (pic.layer) {
+        const at = drawnRect(pic.layer, { w: box.width, h: box.height }, cover);
+        if (at) {
+          u = (x - box.left - at.x) / at.w;
+          v = (y - box.top - at.y) / at.h;
+          if (u < 0 || u > 1 || v < 0 || v > 1) continue; // drawn beside the text
+        }
+      }
+      const { l, a } = coverAt(cover.grid, u, v);
+      if (a < LOOKS_THROUGH) continue;
+      const veil = pic.layer ? this.pseudoVeil(pic.el) : null;
+      // Where exactly a fade begins isn't known: count it by its average.
+      if (veil) return { pic, l: l * (1 - veil.a) + veil.l * veil.a, a: Math.min(a, COVERS - 0.01) };
+      return { pic, l, a };
+    }
+    return null;
+  }
+
+  /** A pale backdrop picture under text becomes dark like the white page it was made for. */
+  private darkenPaper(pic: Element, surface: Surface): boolean {
+    if (!(pic instanceof HTMLImageElement) || pic.hasAttribute(IMAGE_ATTR) || surface.color.l > 0.5) return false;
+    if (!isPaper(this.covers.get(pic.currentSrc)?.grid ?? '')) return false;
+    this.writes.push(() => pic.setAttribute(IMAGE_ATTR, 'paper'));
+    return true;
+  }
+
+  private pseudoVeils = new WeakMap<Element, Oklch | null>();
+  /**
+   * A fade drawn over a background picture with ::before or ::after (from
+   * see-through to the page's white). Dusk turned it dark, so the picture no
+   * longer looks as it did when the page chose its text color.
+   */
+  private pseudoVeil(el: Element): Oklch | null {
+    let veil = this.pseudoVeils.get(el);
+    if (veil !== undefined) return veil;
+    veil = null;
+    for (const part of ['::before', '::after']) {
+      const cs = getComputedStyle(el, part);
+      if (cs.content === 'none' || cs.position !== 'absolute' || !cs.backgroundImage.includes('gradient(')) continue;
+      const g = gradientColor(cs.backgroundImage);
+      if (g && g.color.a >= 0.2 && g.color.l < 0.45) veil = g.color;
+    }
+    this.pseudoVeils.set(el, veil);
+    return veil;
+  }
+
+  private judgePictures(list: OnPicture[]): void {
+    // Read everything first, then write: interleaving would force a style
+    // recalculation per element.
+    interface Text {
+      el: Element;
+      now: Oklch;
+      orig: Oklch | null;
+      /** False: only whether it was light or dark is certain. */
+      exact: boolean;
+      l: number | null;
+      a: number;
+      under: Oklch;
+    }
+    const texts: Text[] = [];
+    const { base } = this.getPalette();
+    for (const { el, pics, surface } of list) {
+      if (!el.isConnected) continue;
+      const rect = textBox(el);
+      const first = pics[0].el.getBoundingClientRect();
+      if (this.onPictures.size < 1000) {
+        this.onPictures.set(el, { pic: pics[0].el, dx: rect.left - first.left, dy: rect.top - first.top });
+        this.hookScroll();
+      }
+      const at = this.pictureAt({ el, pics, surface }, rect);
+      // See-through at this spot, or artwork Dusk recolored to fit the dark page: the text is on the page.
+      const recolored = !!at && !at.pic.layer && (/^(rc|invert|paper)/.test(at.pic.el.getAttribute(IMAGE_ATTR) ?? '') || this.darkenPaper(at.pic.el, surface));
+      if (!at || recolored) {
+        this.checkOn(el, surface);
+        continue;
       }
       const cs = getComputedStyle(el);
-      now.push(parseColor(cs.color));
-      const value = cs.getPropertyValue(ORIGINAL_COLOR).trim();
-      // Nothing set anywhere up the tree: the browser default, black.
-      const c = value ? parseColor(value) : DEFAULT_TEXT;
-      orig.push(c);
-      if (!c) unknown.push(i);
-    });
-    // Colors the custom property can't express (color-mix() …): the slow way, rarely.
-    if (unknown.length && this.readOriginal) {
-      const read = this.readOriginal(unknown.map((i) => els[i]));
-      unknown.forEach((i, k) => (orig[i] = read[k] ? parseColor(read[k]!) : null));
+      const now = parseColor(cs.color);
+      if (!now) continue;
+      const { color: orig, exact } = readOriginalColor(cs.getPropertyValue(ORIGINAL_COLOR), base);
+      texts.push({ el, now, orig, exact, l: at.l, a: at.a, under: surface.color });
     }
-    els.forEach((el, i) => {
-      const o = orig[i];
-      const cur = now[i];
-      if (!o || !cur || o.a < 0.3) return;
-      // Colored text (links, brand accents) in mid tones keeps its hue light in
-      // Dusk's theme, which reads on pictures too; only clearly dark ink flips.
-      // On a fully opaque picture (a video, a photo) the page's own colors were
-      // chosen for exactly that picture: give the text its original color back.
-      if (this.onOpaque.has(el) && !unknown.includes(i)) {
-        // Still (or again) in its own color: nothing to do.
-        if (Math.abs(o.l - cur.l) < 0.12) return;
-        el.setAttribute(INK_ATTR, 'orig');
-        if (__DEBUG__) el.setAttribute('data-dusk-inkwhy', `opaque image o=${formatColor(o)} cur=${formatColor(cur)}`);
-        return;
+    const k = inks(this.getPalette());
+    for (const t of texts) {
+      const { el, now, orig } = t;
+      const mark = (ink: string, why: string) => {
+        if (el.getAttribute(INK_ATTR) === ink) return;
+        this.setInk(el, ink);
+        if (__DEBUG__) this.writes.push(() => el.setAttribute('data-dusk-inkwhy', `${why} l=${t.l?.toFixed(2)} a=${t.a.toFixed(2)} o=${orig && formatColor(orig)} cur=${formatColor(now)}`));
+      };
+      if (now.a === 0 || (orig && orig.a < 0.3)) continue;
+      // The picture over whatever shows through it.
+      const behind: Oklch | null = t.l === null ? null : { l: t.l * t.a + t.under.l * (1 - t.a), c: 0, h: 0, a: 1 };
+      const reads = (c: Oklch) => (behind ? contrast(over(c, behind), behind) : 0);
+      if (orig && t.a >= COVERS) {
+        // The page chose this text's color for exactly this picture: give it back.
+        if (Math.abs(orig.l - now.l) < 0.12) continue;
+        // (Unless it doesn't read there: then something else lies between them.)
+        if (behind && reads(orig) < 2 && reads(now) > reads(orig) * 1.5) continue;
+        if (t.exact) mark('orig', 'picture');
+        else if (orig.c >= 0.08) {
+          // A brand color set through a variable.
+          this.writes.push(() => (el as HTMLElement).style?.setProperty(INK_VAR, formatColor(orig)));
+          mark('own', 'picture');
+        }
+        else mark(orig.l >= 0.6 ? 'light' : 'dark', 'picture');
+        continue;
       }
-      const wantLight = o.l >= (o.c >= 0.08 ? 0.5 : 0.6);
-      if (wantLight !== cur.l >= 0.6) {
-        el.setAttribute(INK_ATTR, wantLight ? 'light' : 'dark');
-        if (__DEBUG__) el.setAttribute('data-dusk-inkwhy', `image o=${formatColor(o)} cur=${formatColor(cur)}`);
-      }
-    });
+      if (!behind || reads(now) >= 4) continue;
+      if (orig && t.exact && reads(orig) >= 4) mark('orig', 'mixed');
+      else if (Math.max(reads(k.light), reads(k.dark)) > reads(now) * 1.2) mark(reads(k.light) >= reads(k.dark) ? 'light' : 'dark', 'mixed');
+    }
+    this.flush();
   }
 
   /** The nearest opaque background behind an element, memoized along the way. */
@@ -627,11 +949,15 @@ export class ContrastFixer {
   private ownSurface(el: Element): Surface | null | undefined {
     if (el === document.documentElement || el === document.body) {
       const p = this.getPalette();
+      // (Pale page textures are dropped, see checkBackdrop in index.ts.)
       return { el, color: { l: p.base, c: p.tint, h: p.hue, a: 1 }, plain: true };
     }
     if (el.tagName === 'IMG' || el.tagName === 'VIDEO' || el.tagName === 'CANVAS' || el.tagName === 'svg') return null;
     const cs = getComputedStyle(el);
-    if (cs.backgroundImage !== 'none' && cs.backgroundImage.includes('url(')) return null;
+    if (cs.backgroundImage !== 'none') {
+      const painted = this.paintedOn(el, cs);
+      if (painted) return painted;
+    }
     const c = parseColor(cs.backgroundColor);
     if (!c || c.a < OPAQUE || parseFloat(cs.opacity) < OPAQUE) return undefined;
     const p = this.getPalette();
@@ -639,6 +965,7 @@ export class ContrastFixer {
     if (this.buttons && this.isButtonLike(el, cs)) {
       if (this.isDarkButton(c, p) && this.standsOut(el, c)) {
         this.writes.push(() => el.setAttribute(BUTTON_ATTR, ''));
+        this.marked.add(el);
         color = inks(p).button;
       } else if (this.isDarkColored(c) && this.blendsIn(el, c)) {
         // A navy or bordeaux button: too close to the dark page. Lift it, keeping its hue.
@@ -653,6 +980,40 @@ export class ContrastFixer {
     // A bar Dusk darkened inside a site's own dark theme: its text was never mapped, check it.
     const plain = Math.abs(color.l - p.base) < 0.07 && color.c < 0.04 && !el.hasAttribute(PATCH_ATTR);
     return { el, color, plain };
+  }
+
+  /** What an element's background images amount to, if they fill it. */
+  private paintedOn(el: Element, cs: CSSStyleDeclaration): Surface | undefined {
+    if (cs.backgroundClip.includes('text')) return undefined; // gradient lettering
+    const p = this.getPalette();
+    const sizes = splitLayers(cs.backgroundSize);
+    const nth = (list: string[], i: number) => list[i % list.length];
+    for (const [i, image] of splitLayers(cs.backgroundImage).entries()) {
+      const size = nth(sizes, i);
+      if (image.includes('gradient(')) {
+        const g = fillsBox(size) ? gradientColor(image) : null;
+        if (!g || g.color.a < OPAQUE) continue;
+        const color = { ...g.color, a: 1 };
+        const plain = Math.abs(color.l - p.base) < 0.07 && color.c < 0.04;
+        return { el, color, plain, unknown: g.spread > 0.35 };
+      }
+      const url = /^url\("?(.*?)"?\)$/.exec(image)?.[1];
+      if (!url) continue;
+      const layer: ImageLayer = {
+        url: url.replace(/\\(.)/g, '$1'),
+        size,
+        pos: nth(splitLayers(cs.backgroundPosition), i),
+        repeat: nth(splitLayers(cs.backgroundRepeat), i),
+      };
+      if (isSmallIcon(layer)) continue;
+      // What shows through it: the element's own color, else what lies behind.
+      const c = parseColor(cs.backgroundColor);
+      const parent = flatParent(el);
+      const under: Surface | null = c && c.a >= OPAQUE ? { el, color: c, plain: false } : parent ? this.surfaceOf(parent) : null;
+      const color = under?.color ?? { l: p.base, c: p.tint, h: p.hue, a: 1 };
+      return { el, color, plain: Math.abs(color.l - p.base) < 0.07 && color.c < 0.04, layer };
+    }
+    return undefined;
   }
 
   /** Darker than what it sits on (not a dark control inside a dark header bar). */

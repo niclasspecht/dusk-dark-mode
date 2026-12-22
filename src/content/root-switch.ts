@@ -29,12 +29,15 @@ export class RootSwitch {
     if (!root) return false;
     if (kind === 'class') {
       const had = root.classList.contains(name);
-      const hadLight = root.classList.contains('light');
+      // `light-theme` next to `dark-theme` would win or clash: swap them, like the site does.
+      const light = ['light', name.replace(/dark|night/, 'light'), name.replace(/dark|night/, 'day')].filter(
+        (c) => c !== name && root.classList.contains(c),
+      );
       root.classList.add(name);
-      root.classList.remove('light');
+      root.classList.remove(...light);
       this.undo = () => {
         if (!had) root.classList.remove(name);
-        if (hadLight) root.classList.add('light');
+        root.classList.add(...light);
       };
       this.target = root;
     } else {

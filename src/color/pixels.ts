@@ -22,6 +22,52 @@ export const SIZE = 96;
 /** Recolor rasters up to this many pixels; larger ones aren't logos. */
 export const MAX_RECOLOR_PIXELS = 1024 * 1024;
 
+/** A picture is summarized as GRID × GRID cells: how light and how opaque it is where. */
+export const GRID = 8;
+
+/** Two hex digits per cell, row by row: lightness (OKLCH) and opacity, 0–f each. */
+export function coverGrid(data: Uint8ClampedArray, width: number): string {
+  const height = Math.floor(data.length / 4 / width);
+  let out = '';
+  for (let gy = 0; gy < GRID; gy++) {
+    const y0 = Math.floor((gy * height) / GRID);
+    const y1 = Math.max(y0 + 1, Math.floor(((gy + 1) * height) / GRID));
+    for (let gx = 0; gx < GRID; gx++) {
+      const x0 = Math.floor((gx * width) / GRID);
+      const x1 = Math.max(x0 + 1, Math.floor(((gx + 1) * width) / GRID));
+      let r = 0, g = 0, b = 0, a = 0, n = 0;
+      for (let y = y0; y < y1 && y < height; y++) {
+        for (let x = x0; x < x1 && x < width; x++) {
+          const i = (y * width + x) * 4;
+          const w = data[i + 3] / 255;
+          r += data[i] * w;
+          g += data[i + 1] * w;
+          b += data[i + 2] * w;
+          a += w;
+          n++;
+        }
+      }
+      const l = a > 0 ? srgbToOklch(r / a / 255, g / a / 255, b / a / 255).l : 0;
+      out += Math.round(Math.min(1, l) * 15).toString(16) + Math.round((n ? a / n : 0) * 15).toString(16);
+    }
+  }
+  return out;
+}
+
+/** Lightness and opacity of a picture at a spot (0–1 from its top left corner). */
+export function coverAt(grid: string, u: number, v: number): { l: number; a: number } {
+  const cell = (t: number) => Math.min(GRID - 1, Math.max(0, Math.floor(t * GRID)));
+  const i = (cell(v) * GRID + cell(u)) * 2;
+  return { l: parseInt(grid[i], 16) / 15, a: parseInt(grid[i + 1], 16) / 15 };
+}
+
+/** Pale and opaque all over: a backdrop (soft gradient, paper texture), not a picture of something. */
+export function isPaper(grid: string): boolean {
+  if (!grid) return false;
+  for (let i = 0; i < grid.length; i += 2) if (parseInt(grid[i], 16) < 13 || parseInt(grid[i + 1], 16) < 14) return false;
+  return true;
+}
+
 /** Recolor RGBA pixels in place with transformArt (alpha kept). */
 export function recolorPixels(data: Uint8ClampedArray, p: Palette, mapLight: boolean): void {
   const cache = new Map<number, number>();
